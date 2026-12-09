@@ -1,22 +1,40 @@
 {
   "name": "opencode-superagent",
   "version": "0.0.1",
-  "private": true,
   "type": "module",
-  "description": "A Router/Worker super-agent skeleton for OpenCode: one dispatcher session, one isolated session per ticket.",
+  "description": "A Router/Worker super-agent for OpenCode: one dispatcher session that never does the work, one isolated session per ticket.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/starCarlos/opencode-superagent.git"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "agent",
+    "orchestration",
+    "multi-agent",
+    "router",
+    "subagent"
+  ],
   "main": "src/index.ts",
   "exports": {
     ".": "./src/index.ts"
   },
   "files": [
-    "src"
+    "src",
+    "LICENSE",
+    "README.md"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit"
   },
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "devDependencies": {
     "@opencode/plugin": "^2.5.0",
-    "@types/node": "^22.20.7",
-    "typescript": "^5.9.3"
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
   }
 }
