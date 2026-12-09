@@ -121,6 +121,33 @@ rejecting.
 
 `session.switchModel({ sessionID, model: { providerID, id } })` resolves.
 
+## Intercepting a tool call
+
+`ToolHooks` (`execute.before` / `execute.after`) callbacks return
+`Promise<void> | void` — they **observe** a call and cannot veto it or replace
+its result.
+
+The only interception point is the tool transform itself: `editor.update` hands
+you a mutable tool, so you can wrap `execute`.
+
+```ts
+await ctx.tool.transform((editor) => {
+  const original = editor.get("shell")?.execute
+  if (!original) return
+  editor.update("shell", (tool) => {
+    tool.execute = (async (input, context) => {
+      if (shouldBlock(input, context)) return { content: "refused: ..." }
+      return original(input, context)
+    }) as typeof tool.execute
+  })
+})
+```
+
+Not exercised in this repo: testing it requires a real tool call, which needs a
+model turn. Prefer a permission rule whenever the condition is expressible as
+`action` + `resource` (whole-value wildcards such as `git push *`); reach for
+the wrapper only when the decision depends on the call's arguments.
+
 ## Not verified yet
 
 - End-to-end `delegate → worker runs → report → router wakes`. The configured
