@@ -138,6 +138,7 @@ Verified on the Router session created by this plugin:
 | `shell` | `Permission denied: shell` |
 | `edit` | `Permission denied: edit` |
 | `execute` | `Permission denied: execute` |
+| `subagent` | 架构上同样需要，未单独断言（`subagent` 是 V2 里把 `task` 改名后的动作） |
 
 Control: a session created with `{ action: "probe_ok", effect: "allow" }`
 resolves `assert` normally, so the check discriminates rather than always

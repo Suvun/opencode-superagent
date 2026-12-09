@@ -5,9 +5,10 @@
  * 重入保护和「失败也不丢」的收尾。
  */
 import { due, failed, isDead, type Effect } from "../core/effects.js"
+import { markAttention } from "../core/tickets.js"
 import type { Ctx } from "./sessions.js"
 import { notifyQuietly, wake } from "./sessions.js"
-import { isPaused, listEffects, removeEffect, saveEffect, type KV } from "./store.js"
+import { getTicket, isPaused, listEffects, removeEffect, saveEffect, saveTicket, type KV } from "./store.js"
 
 /** 每轮最多投递多少条，避免一次 tick 卡在大量会话上。 */
 const BATCH = 8
@@ -26,7 +27,10 @@ function describeError(error: unknown): string {
   return String(error)
 }
 
-/** 落盘并尽快触发一次排空。 */
+/**
+ * 落盘并尽快触发一次排空。
+ * 注意：队列没启动时 `kick` 为空，这里只会落盘、不会投递，等 `startQueue` 起来才发。
+ */
 export async function enqueue(kv: KV, effect: Effect): Promise<void> {
   await saveEffect(kv, effect)
   kick?.()
@@ -42,8 +46,6 @@ export function startQueue(ctx: Ctx, options?: { readonly intervalMs?: number })
   let running = false
   /** 跑的过程中又来了新任务，跑完再补一轮。 */
   let requested = false
-  /** 上一轮看到的暂停状态。 */
-  let paused = false
   let scheduled = false
   let stopped = false
 
@@ -67,8 +69,7 @@ export function startQueue(ctx: Ctx, options?: { readonly intervalMs?: number })
 
   const drain = async (): Promise<void> => {
     try {
-      paused = await isPaused(ctx.storage)
-      if (paused) return
+      if (await isPaused(ctx.storage)) return
 
       const now = Date.now()
       const batch = due(await listEffects(ctx.storage), now).slice(0, BATCH)
@@ -86,10 +87,24 @@ export function startQueue(ctx: Ctx, options?: { readonly intervalMs?: number })
           const next = failed(effect, Date.now(), message)
           await saveEffect(ctx.storage, next)
           if (isDead(next)) {
-            // 死掉的投递不删：留在存储里让健康检查看得到。
+            // 死掉的投递不删：留在存储里让健康检查看得到，也能手动重发。
             console.error(
               `[superagent] 投递失败已达上限，保留待检查：id=${next.id} attempts=${next.attempts} lastError=${next.lastError ?? message}`,
             )
+            // 工单不能看起来一切正常：这条路没通知到 Router，得有个人知道。
+            if (next.ticketID) {
+              const ticket = await getTicket(ctx.storage, next.ticketID)
+              if (ticket) {
+                await saveTicket(
+                  ctx.storage,
+                  markAttention(
+                    ticket,
+                    Date.now(),
+                    `投递失败：${next.attempts} 次尝试后放弃通知 Router（${next.lastError ?? "未知错误"}）。用 superagent_retry_dead 重发。`,
+                  ),
+                )
+              }
+            }
           }
         }
       }

@@ -61,6 +61,7 @@ Router 会话的 id 由工作区目录哈希派生（`ses_superagent_router_<has
 | `superagent_tell` | Router | 往正在跑的任务里补话，不打断当前这一步 |
 | `superagent_pause` | Router | 全局暂停/恢复派单与投递 |
 | `superagent_health` | Router | 并发占用、队列积压、失败投递、是否需要人 |
+| `superagent_retry_dead` | Router | 重发 5 次后放弃的投递 |
 | `superagent_report` | worker | 汇报，四种状态 |
 
 ## 几个不只是接线的地方
@@ -78,8 +79,13 @@ Router 会话的 id 由工作区目录哈希派生（`ses_superagent_router_<has
 `attention`（等人拍板）的不恢复——自动唤醒等于替人做了决定。
 
 **Router 结构上不能动手。**
-`shell` / `edit` / `execute` 三个权限动作直接 deny，不是靠提示词劝。opencode 的 agent 没有工具白名单字段，
-权限是唯一等价手段（DSH 用的是工具白名单）。
+`shell` / `edit` / `execute` / `subagent` 四个权限动作直接 deny，不是靠提示词劝。
+opencode 的 agent 没有工具白名单字段，权限是唯一等价手段（DSH 用的是工具白名单）。
+`subagent` 那条容易漏：不禁的话 Router 可以派子代理替它动手，等于绕过前三条。
+
+**投递失败不会无声无息。**
+5 次退避重试后放弃，那条 Effect 留在存储里，对应工单被拉到 `attention` 并写清原因，
+`superagent_health` 能看到，`superagent_retry_dead` 可以重发。
 
 ## 结构
 

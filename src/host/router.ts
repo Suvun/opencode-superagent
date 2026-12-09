@@ -28,6 +28,8 @@ const ROUTER_PERMISSIONS: Array<{ action: string; resource: string; effect: "all
   { action: "shell", resource: "*", effect: "deny" },
   { action: "edit", resource: "*", effect: "deny" },
   { action: "execute", resource: "*", effect: "deny" },
+  // 不禁 subagent 的话，Router 可以派子代理替它动手，等于绕过上面三条。
+  { action: "subagent", resource: "*", effect: "deny" },
 ]
 
 export interface EnsureRouterOptions {

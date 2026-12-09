@@ -19,7 +19,10 @@
 - [x] **重启恢复**。`open` 状态的工单投续跑说明；worker 会话没了标 failed；`attention` 不自动唤醒。
 - [x] **暂停/恢复**。`superagent_pause`，暂停时队列挂起不投也不丢。
 - [x] **健康视图**。`superagent_health`：并发占用、队列积压、失败投递、需要人拍板的工单。
-- [x] **core 单元测试**。43 个用例覆盖状态迁移、去重、退避、到期选择、截断。
+- [x] **死信可救**。失败 5 次的投递留在存储里，对应工单拉到 `attention`，`superagent_retry_dead` 可重发。
+- [x] **Router 不能用 subagent 绕过限制**。`subagent` 也 deny 了（reviewer 指出的漏洞）。
+- [x] **派单不留幽灵会话**。工单落盘失败时中断已经开起来的 worker。
+- [x] **core 单元测试**。48 个用例覆盖状态迁移、去重、退避、到期选择、截断、复活与 attention 提升。
 
 ## 必须先做完的
 
@@ -39,6 +42,13 @@
       opencode 的 GUI 插件（`./gui-experimental`）可以加面板，但只能验证到 typecheck。
 - [ ] **提示词在线可改**。现在改 Router 提示词要改代码。
       `ctx.agent.transform` + `ctx.agent.reload()` 应该能做，未验证。
+
+## 已知取舍（确认过，不改）
+
+- **去重会吞掉重复的 progress**。worker 连续两次报同样正文，第二次不投。
+  状态轮询式的汇报会丢信息，但重复唤醒 Router 的代价更大。
+- **`stop_ticket` 中途崩溃**：工单已存 `stopped` 但 `interrupt` 没生效，worker 会继续跑到自己结束。
+  罕见，且下次 `report` 时会被终态规则挡住，不会造成状态错乱。
 
 ## 需要时再做
 

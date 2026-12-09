@@ -97,6 +97,15 @@ export function withInput(
   }
 }
 
+/**
+ * 投递失败时要有人知道：把工单拉到 attention，而不是让它看起来正常。
+ * 已经结束的工单不动。
+ */
+export function markAttention(ticket: Ticket, now: number, message: string): Ticket {
+  if (isTerminal(ticket.state)) return ticket
+  return applyReport(ticket, { status: "question", message, at: now })
+}
+
 /** A ticket whose worker session disappeared can no longer be worked on. */
 export function markFailed(ticket: Ticket, now: number, message: string): Ticket {
   return applyReport(ticket, { status: "failed", message, at: now })

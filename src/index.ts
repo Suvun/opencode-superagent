@@ -10,7 +10,7 @@
  */
 import { Plugin } from "@opencode/plugin"
 
-import { isDead, newEffect, stats } from "./core/effects.js"
+import { isDead, newEffect, revive, stats } from "./core/effects.js"
 import { spill } from "./core/spill.js"
 import {
   applyReport,
@@ -99,6 +99,8 @@ async function registerRouterAgent(ctx: Ctx): Promise<void> {
         { action: "shell", resource: "*", effect: "deny" },
         { action: "edit", resource: "*", effect: "deny" },
         { action: "execute", resource: "*", effect: "deny" },
+        // 不禁 subagent，Router 就能派子代理替它动手，等于绕过上面三条。
+        { action: "subagent", resource: "*", effect: "deny" },
       ]
     })
   })
@@ -183,7 +185,17 @@ async function registerTools(ctx: Ctx, config: Config): Promise<void> {
           workerSessionID,
           now,
         })
-        await saveTicket(ctx.storage, ticket)
+        try {
+          await saveTicket(ctx.storage, ticket)
+        } catch (error) {
+          // 工单存不下来就别留着那个 worker：它会一直跑，而 report 找不到工单。
+          try {
+            await ctx.session.interrupt({ sessionID: workerSessionID as never })
+          } catch {
+            // 已经没了也无所谓。
+          }
+          return json(`派单失败（工单无法保存）：${error instanceof Error ? error.message : String(error)}`)
+        }
 
         return json(`已派单 ${ticketID}「${title}」，worker 会话 ${workerSessionID}。它跑完或要拍板时会回报。`)
       },
@@ -340,6 +352,19 @@ async function registerTools(ctx: Ctx, config: Config): Promise<void> {
           queue: stats(effects),
           dead_effects: dead.map((e) => ({ id: e.id, attempts: e.attempts, lastError: e.lastError })),
         })
+      },
+    })
+
+    editor.add({
+      name: "retry_dead",
+      description: "重发已经放弃的投递（5 次失败后不再重试的那些）。工单被投递失败拉到 attention 后用它补救。",
+      options: { namespace: "superagent" },
+      input: { type: "object", properties: {}, additionalProperties: false },
+      execute: async () => {
+        const dead = (await listEffects(ctx.storage)).filter(isDead)
+        if (dead.length === 0) return json("没有放弃的投递。")
+        for (const effect of dead) await enqueue(ctx.storage, revive(effect, Date.now()))
+        return json(`已重新排队 ${dead.length} 条：${dead.map((e) => e.id).join("、")}`)
       },
     })
 

@@ -75,6 +75,11 @@ export function failed(effect: Effect, now: number, error: string): Effect {
   return { ...effect, attempts, nextAt: now + backoff(attempts), lastError: error }
 }
 
+/** Put a dead effect back in the queue with a clean attempt count. */
+export function revive(effect: Effect, now: number): Effect {
+  return { ...effect, attempts: 0, nextAt: now, lastError: undefined }
+}
+
 /** Queue depth by state, for the health tool. */
 export interface QueueStats {
   readonly pending: number
