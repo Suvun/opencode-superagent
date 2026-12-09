@@ -45,8 +45,8 @@ This is the "inject without starting a turn" primitive.
 ## Fixed session ids
 
 `session.create({ id: "ses_..." })` **honours the id you pass**; it does not
-require a generated one. `session.get({ sessionID })` finds it by that id, and
-creating a second session with the same id is refused. This makes
+require a generated one. `session.get({ sessionID })` finds it by that id. (Creating a second session
+with an id already in use is untested — avoid relying on it.) This makes
 "derive the id from the workspace, look it up, create if missing" viable
 without any separate registry of session ids.
 
