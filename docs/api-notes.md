@@ -101,6 +101,30 @@ Built-in: `edit`, `shell`, `read`, `external_directory`, `execute`, `skill`,
 `subagent`, plus `opencode_*` for MCP resources. V1 names (`bash`, `task`) are
 gone.
 
+## Interrupting a running session
+
+`session.interrupt({ sessionID, resume? })` → `{ interrupted: boolean }`.
+
+Verified: on an **idle** session and on a **non-existent** session it resolves
+`{ interrupted: false }` instead of throwing. So it is safe to call
+unconditionally, but `false` means "nothing was running" — do not report a stop
+as if work had been interrupted.
+
+**`session.active()` and `session.background()` are NOT exposed to plugins.**
+They exist on `SessionApi`, but the plugin's `SessionDomain` is a `Pick` that
+omits them, so a plugin cannot ask "what is running right now".
+
+To know whether a session is running, subscribe to the event stream instead:
+
+- `session.status` — `status.type` is `"idle" | "busy" | "retry"`
+- `session.idle` — fires when a session goes idle
+
+`ctx.event.subscribe({ types: ["session.status"] })`, or the
+`session.hook("experimental.idle")` hook, which receives
+`{ sessionID, background }`.
+
+`resume` semantics are untested.
+
 ## Permissions
 
 `ctx.permission.assert({ sessionID, action, resources })` evaluates a session's

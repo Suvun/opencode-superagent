@@ -202,14 +202,23 @@ async function registerTools(ctx: Ctx, config: Config): Promise<void> {
         if (!ticket) return json(`没有 ${id}。`)
         if (isTerminal(ticket.state)) return json(`${id} 已经结束（${ticket.state}）。`)
 
+        // interrupt 对空闲或不存在的会话都返回 false 而不报错，所以结果要如实转述，
+        // 不能一律说「已终止」。
+        let interrupted = false
         try {
-          await ctx.session.interrupt({ sessionID: ticket.workerSessionID as never })
+          const result = await ctx.session.interrupt({ sessionID: ticket.workerSessionID as never })
+          interrupted = result.interrupted
         } catch {
-          // 会话可能已经没了，仍然把工单标成终止。
+          // 会话可能已经不在了：工单照样终止。
         }
         await saveTicket(ctx.storage, stopTicket(ticket, Date.now()))
+
         const reason = typeof args.reason === "string" ? ` 原因：${args.reason}` : ""
-        return json(`已终止 ${id}。${reason}`)
+        return json(
+          interrupted
+            ? `已终止 ${id}，worker 当前回合已中断。${reason}`
+            : `已终止 ${id}。worker 当时没有在跑，没有中断任何执行。${reason}`,
+        )
       },
     })
 

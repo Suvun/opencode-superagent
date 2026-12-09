@@ -20,6 +20,11 @@
       判据：派单后 1 秒内看到「已派给 T-xxx」。
 - [ ] **worker 崩溃/静默检测**。现在 worker 卡住没人知道。
       判据：worker 超过 N 分钟无输出，Router 收到一条提示。
+      手法：`session.active()` 插件拿不到，要订阅 `session.status`（idle/busy/retry）
+      或 `session.hook("experimental.idle")`，自己在内存里维护 running 集合。
+- [x] **中断正在跑的 worker**。`stop_ticket` 已调 `session.interrupt`，
+      实测对空闲/不存在的会话返回 `{interrupted:false}` 而不抛错，现在如实转述结果。
+      未验证：对真正在跑的会话是否真的打断当前回合（要模型回合，provider 不通）。
 - [ ] **重试与重派**。`stop_ticket` 之后能不能原样重派，而不是重新描述一遍。
 - [ ] **给 core 加单元测试**。`tickets.ts` 是纯函数，用 tsc 编到临时目录再 node 跑即可，
       目前只有一次性脚本验证过去重逻辑。
