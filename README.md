@@ -23,6 +23,18 @@ src/
 - 工具 `superagent_delegate` / `_tickets` / `_ticket_detail` / `_stop_ticket` / `_report`
 - 工单状态：`open` → `attention` / `done` / `failed` / `stopped`
 
+## 安装
+
+还没发到 npm。两种装法：
+
+```sh
+# 从 git 装（推荐）
+opencode plugin add github:starCarlos/opencode-superagent
+
+# 本地开发：在 opencode.json 里指向仓库根目录
+{ "plugins": ["./"] }
+```
+
 ## 怎么用
 
 1. 在本仓库根目录打开 OpenCode（`opencode.json` 已经指向 `"./"` 作为本地插件）
