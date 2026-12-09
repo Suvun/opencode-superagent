@@ -129,6 +129,30 @@ To know whether a session is running, subscribe to the event stream instead:
 `not.?found|no such|missing|does not exist` 判断，判不出就跳过本轮而不是标失败——
 宁可这一轮不恢复，也不要把健康工单永久标成 failed（failed 之后没有逻辑会再救它）。
 
+## Child sessions inherit the creator's permissions
+
+Verified: `session.create({ parentID })` makes the child **inherit the parent's
+session ruleset**. A worker created under the Router therefore inherits
+`shell/edit/execute/subagent: deny` and can do nothing.
+
+Passing `permissions` explicitly on the child **overrides** the inherited rules:
+
+| case | `assert(shell)` on the child |
+| --- | --- |
+| child of a deny-all parent, no `permissions` | `Permission denied: shell` |
+| child of the same parent, `permissions: [{ shell, "*", allow }]` | resolves |
+| no `parentID`, `agent: "build"` | resolves |
+
+`parentID` also has two side effects that made it unusable here:
+
+- the child counts as a **subagent**, so it hits the host's nesting depth limit
+  (1) and cannot spawn its own subagents;
+- the host pushes its **own** "subagent completed" synthetic message into the
+  parent, duplicating our `report`.
+
+So workers are created **without** `parentID`. The cost is that they appear as
+top-level sessions in the session list.
+
 ## Permissions
 
 `ctx.permission.assert({ sessionID, action, resources })` evaluates a session's

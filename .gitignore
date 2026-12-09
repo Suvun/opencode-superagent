@@ -1,3 +1,4 @@
 node_modules/
 spike-result.json
 .opencode/plugins/spike.ts
+pastes/

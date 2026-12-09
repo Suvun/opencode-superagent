@@ -6,8 +6,25 @@ import { Plugin } from "@opencode/plugin"
 
 export type Ctx = Plugin.Context
 
+/**
+ * worker 要真的能干活。
+ *
+ * 两个坑都在这里踩过：
+ * 1. 用 `parentID` 挂到 Router 下面，子会话会**继承父会话的 permissions**，
+ *    于是 Router 的 shell/edit deny 会原样落到 worker 头上，worker 什么都做不了。
+ * 2. `parentID` 还会让 worker 变成宿主的「子代理」：受深度上限约束（不能再开子代理），
+ *    并且宿主会自己往 Router 里推一条 subagent 完成通知，和我们的 report 重复。
+ *
+ * 所以不挂 parentID，改为显式放权限。代价是 worker 会话会作为顶层会话出现在列表里。
+ */
+const WORKER_PERMISSIONS = [
+  { action: "shell", resource: "*", effect: "allow" as const },
+  { action: "edit", resource: "*", effect: "allow" as const },
+  { action: "execute", resource: "*", effect: "allow" as const },
+  { action: "external_directory", resource: "*", effect: "allow" as const },
+]
+
 export interface WorkerSpec {
-  readonly parentSessionID: string
   readonly title: string
   readonly assignment: string
   /** Agent used by the worker session; defaults to the host's `build`. */
@@ -22,10 +39,10 @@ export interface WorkerSpec {
  */
 export async function spawnWorker(ctx: Ctx, spec: WorkerSpec): Promise<string> {
   const created = await ctx.session.create({
-    parentID: spec.parentSessionID as never,
     title: spec.title,
     ...(spec.agent ? { agent: spec.agent as never } : {}),
     ...(spec.model ? { model: spec.model as never } : {}),
+    permissions: WORKER_PERMISSIONS as never,
   })
   const workerSessionID = created.id as string
 

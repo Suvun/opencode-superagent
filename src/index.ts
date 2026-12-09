@@ -173,7 +173,6 @@ async function registerTools(ctx: Ctx, config: Config): Promise<void> {
         let workerSessionID: string
         try {
           workerSessionID = await spawnWorker(ctx, {
-            parentSessionID,
             title: `${ticketID} ${title}`,
             assignment: workerAssignment({ ticketID, title, request }),
             agent,

@@ -19,7 +19,9 @@ opencode plugin add github:starCarlos/opencode-superagent
 
 ## 怎么用
 
-1. 侧边栏里一直有一个标题为 **⚡ Super Router** 的会话，点进去说话
+1. 有一个标题为 **⚡ Super Router** 的会话（id 由目录哈希派生），点进去说话。
+   已知：`opencode session list` 不列它（原因未查明），但 `/api/session?directory=` 里有；
+   定位不到时可以直接用它的 id：`opencode run -s <id> --agent super-router`
 2. 它把任务 `delegate` 出去，worker 在子会话里干活
 3. worker 用 `report` 汇报，Router 转述给你
 
@@ -86,6 +88,12 @@ opencode 的 agent 没有工具白名单字段，权限是唯一等价手段（D
 **但它管不到 MCP 工具。** 如果你在配置里装了带写能力的 MCP server（filesystem、github 之类），
 Router 照样能调，那四条 deny 拦不住——MCP 工具的权限动作按 server 名生成，插件没法通用枚举。
 要彻底锁死，只能在 MCP 配置里对 Router 单独 deny，或者干脆不给它带写能力的 server。
+
+**worker 不挂在 Router 下面。**
+worker 会话是顶层会话，不是 Router 的子会话。原因是子会话会**继承父会话的权限**，
+于是 Router 的 `shell/edit` deny 会原样落到 worker 头上，worker 什么都做不了；
+`parentID` 还会让 worker 撞上宿主的子代理深度上限，并让宿主额外推一条重复的完成通知。
+代价是 worker 会混在会话列表里。
 
 **投递失败不会无声无息。**
 5 次退避重试后放弃，那条 Effect 留在存储里，对应工单被拉到 `attention` 并写清原因，

@@ -30,12 +30,16 @@
 - [x] **派单不留窗口**。并发判断加了在途占位；`spawnWorker` 里 prompt 失败会 interrupt + remove 掉刚建的会话。
 - [x] **core 单元测试**。54 个用例覆盖状态迁移、终态规则、去重、退避、到期选择、截断、复活、attention 与 reopen。
 
-## 必须先做完的
+## 已验证端到端
 
-- [ ] **端到端跑通**。`delegate → worker 干完 → report → Router 醒` 至今没在真实模型上跑过，
-      因为配置的 provider（`192.168.1.200`）一直不可达。
-      判据：一次真实会话里 Router 收到「已完成」并复述产出位置。
-- [ ] **队列在真实运行中的表现**。退避、重入、暂停这些逻辑有测试，但排空循环本身没跑过。
+- [x] **端到端跑通**（2026-12-09，`local-llm/gpt-6.2-sol`）。一次真实会话里：
+      Router 收到请求 → 调 `superagent_delegate` → worker 会话创建并执行 → 写出文件 →
+      `superagent_report` 回传 → Router 收到「已完成」并转述。四步都确认了。
+      过程中查出并修掉两个真问题：worker 继承 Router 的 deny 权限（什么都干不了）、
+      `parentID` 导致的子代理深度上限与重复通知。
+
+## 必须先做完的
+- [ ] **队列在真实运行中的表现**。端到端跑过一次成功投递，但退避、重入、暂停这些路径没在运行时走过。
 - [ ] **验证 `create({model})` 是否真给 worker 钉住模型**。`Session.Info` 不回传 model，只能看实际调用。
 
 ## 让它更像 super agent
@@ -58,6 +62,14 @@
   所以状态不会错乱，但那个 worker 白跑一段。
 
 ## 已知未覆盖
+
+- [ ] **`opencode session list` 不列出 Router 会话**。API `/api/session?directory=` 里有，
+      自定义 id、emoji 标题、`super-router` agent、permissions 都能单独排除，原因未查明。
+      桌面侧边栏是否显示未验证。
+- [ ] **worker 不能用 subagent**。不用 `parentID` 后它不再是子代理，但也没验证过它能开子代理。
+- [ ] **report 被 paste-to-file 插件转成附件**。正文超过该插件的 `maxChars`（本机 600）时，
+      Router 收到的是附件提示 + 需要自己 `read` 一次。不是我们的 bug，但 `reportLimit` 默认 1200
+      比 600 大，实际会多吃一步。
 
 - [ ] **MCP 工具不在 Router 的 deny 范围内**。`shell`/`edit`/`execute`/`subagent` 拦不住 MCP server
       提供的写能力工具（filesystem、github 之类），因为那些动作按 server 名生成，插件无法通用枚举。
