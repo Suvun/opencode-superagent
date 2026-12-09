@@ -19,6 +19,7 @@ import {
   isUrgent,
   newTicketID,
   openTicket,
+  reopenForInput,
   reportKey,
   stopTicket,
   withDelivery,
@@ -37,12 +38,16 @@ import {
   listEffects,
   listTickets,
   openTickets,
+  removeEffect,
   saveTicket,
   setPaused,
 } from "./host/store.js"
 import { ROUTER_AGENT_ID, ROUTER_SYSTEM, workerAssignment } from "./prompts.js"
 
 const DEFAULT_WORKER_AGENT = "build"
+
+/** 正在派单但还没落盘的数量，参与并发上限判断，堵住「检查完到建好之间」的窗口。 */
+let pendingDispatch = 0
 const DEFAULT_MAX_WORKERS = 4
 const DEFAULT_REPORT_LIMIT = 1_200
 
@@ -149,7 +154,7 @@ async function registerTools(ctx: Ctx, config: Config): Promise<void> {
         }
 
         const running = (await openTickets(ctx.storage)).filter((t) => t.state === "open")
-        if (running.length >= config.maxWorkers) {
+        if (running.length + pendingDispatch >= config.maxWorkers) {
           const names = running.map((t) => `${t.id}「${t.title}」`).join("、")
           return json(
             `已达并发上限 ${config.maxWorkers}，占用的任务：${names}。` +
@@ -164,6 +169,7 @@ async function registerTools(ctx: Ctx, config: Config): Promise<void> {
         const ticketID = newTicketID(now)
         const agent = typeof args.agent === "string" && args.agent.trim() ? args.agent.trim() : DEFAULT_WORKER_AGENT
 
+        pendingDispatch += 1
         let workerSessionID: string
         try {
           workerSessionID = await spawnWorker(ctx, {
@@ -175,6 +181,8 @@ async function registerTools(ctx: Ctx, config: Config): Promise<void> {
           })
         } catch (error) {
           return json(`派单失败：${error instanceof Error ? error.message : String(error)}`)
+        } finally {
+          pendingDispatch -= 1
         }
 
         const ticket = openTicket({
@@ -264,6 +272,10 @@ async function registerTools(ctx: Ctx, config: Config): Promise<void> {
         } catch {
           // 会话可能已经不在了：工单照样终止。
         }
+        // 不取消待投递的 Effect，队列下一轮会把已停的 worker 重新唤醒继续干活。
+        for (const effect of (await listEffects(ctx.storage)).filter((e) => e.ticketID === id)) {
+          await removeEffect(ctx.storage, effect.id).catch(() => {})
+        }
         await saveTicket(ctx.storage, stopTicket(ticket, Date.now()))
 
         const reason = typeof args.reason === "string" ? ` 原因：${args.reason}` : ""
@@ -300,7 +312,9 @@ async function registerTools(ctx: Ctx, config: Config): Promise<void> {
         if (isTerminal(ticket.state)) return json(`${id} 已经结束（${ticket.state}），要接着做就重新派单。`)
 
         const now = Date.now()
-        await saveTicket(ctx.storage, withInput(ticket, { at: now, text: message, from: "router", urgent: false }))
+        // 答复了 question，工单不该继续显示「待人拍板」；否则 health 一直报需要人，重启也不续跑。
+        const resumed = reopenForInput(ticket, now)
+        await saveTicket(ctx.storage, withInput(resumed, { at: now, text: message, from: "router", urgent: false }))
         await enqueue(
           ctx.storage,
           newEffect({
@@ -411,17 +425,23 @@ async function registerTools(ctx: Ctx, config: Config): Promise<void> {
         const short = spill(message, config.reportLimit, `用 superagent_ticket_detail({ticket_id:"${next.id}"}) 看全文`)
         const text = formatReport(next, short.text, status)
 
-        await enqueue(
-          ctx.storage,
-          newEffect({
-            id: `report-${next.id}-${now}`,
-            kind: isUrgent(status) ? "wake" : "notice",
-            sessionID: ticket.parentSessionID,
-            text,
-            now,
-            ticketID: next.id,
-          }),
-        )
+        try {
+          await enqueue(
+            ctx.storage,
+            newEffect({
+              id: `report-${next.id}-${now}`,
+              kind: isUrgent(status) ? "wake" : "notice",
+              sessionID: ticket.parentSessionID,
+              text,
+              now,
+              ticketID: next.id,
+            }),
+          )
+        } catch (error) {
+          // 没进队列就回滚指纹，否则 worker 重试会被判成重复，这条汇报永久丢失。
+          await saveTicket(ctx.storage, ticket).catch(() => {})
+          return json(`汇报未能入队：${error instanceof Error ? error.message : String(error)}。请再调用一次 report。`)
+        }
 
         return json(`已汇报给 Router（${status}）${short.spilled ? "，正文已截断" : ""}。`)
       },

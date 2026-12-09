@@ -83,6 +83,10 @@ Router 会话的 id 由工作区目录哈希派生（`ses_superagent_router_<has
 opencode 的 agent 没有工具白名单字段，权限是唯一等价手段（DSH 用的是工具白名单）。
 `subagent` 那条容易漏：不禁的话 Router 可以派子代理替它动手，等于绕过前三条。
 
+**但它管不到 MCP 工具。** 如果你在配置里装了带写能力的 MCP server（filesystem、github 之类），
+Router 照样能调，那四条 deny 拦不住——MCP 工具的权限动作按 server 名生成，插件没法通用枚举。
+要彻底锁死，只能在 MCP 配置里对 Router 单独 deny，或者干脆不给它带写能力的 server。
+
 **投递失败不会无声无息。**
 5 次退避重试后放弃，那条 Effect 留在存储里，对应工单被拉到 `attention` 并写清原因，
 `superagent_health` 能看到，`superagent_retry_dead` 可以重发。
@@ -104,7 +108,7 @@ src/
 │   ├── recover.ts  重启恢复
 │   └── models.ts   `provider/model` 解析
 ├── prompts.ts      Router 与 worker 的提示词
-└── index.ts        注册 agent 与 8 个工具
+└── index.ts        注册 agent 与 9 个工具
 ```
 
 `core/` 不 import `host/`，也不做 I/O。以后要换宿主，切这一刀。

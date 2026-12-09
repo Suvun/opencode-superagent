@@ -22,7 +22,13 @@
 - [x] **死信可救**。失败 5 次的投递留在存储里，对应工单拉到 `attention`，`superagent_retry_dead` 可重发。
 - [x] **Router 不能用 subagent 绕过限制**。`subagent` 也 deny 了（reviewer 指出的漏洞）。
 - [x] **派单不留幽灵会话**。工单落盘失败时中断已经开起来的 worker。
-- [x] **core 单元测试**。48 个用例覆盖状态迁移、去重、退避、到期选择、截断、复活与 attention 提升。
+- [x] **停止时取消待投递**。`stop_ticket` 会删掉该工单排队的 Effect，否则队列下一轮会把已停的 worker 重新唤醒。
+- [x] **答复后工单回到 open**。`tell` 回答 question 时把 `attention` 迁回 `open`，否则 health 一直报需要人、重启也不续跑。
+- [x] **投递与记账解耦**。队列投递成功后才删记录，删失败只记日志（不再重复投并伪造 attention）；
+      `report` 入队失败会回滚去重指纹，避免汇报永久丢失。
+- [x] **恢复不误判**。`session.get` 只有报错文本像「不存在」才标 failed，启动期瞬时错误跳过本轮。
+- [x] **派单不留窗口**。并发判断加了在途占位；`spawnWorker` 里 prompt 失败会 interrupt + remove 掉刚建的会话。
+- [x] **core 单元测试**。54 个用例覆盖状态迁移、终态规则、去重、退避、到期选择、截断、复活、attention 与 reopen。
 
 ## 必须先做完的
 
@@ -48,7 +54,14 @@
 - **去重会吞掉重复的 progress**。worker 连续两次报同样正文，第二次不投。
   状态轮询式的汇报会丢信息，但重复唤醒 Router 的代价更大。
 - **`stop_ticket` 中途崩溃**：工单已存 `stopped` 但 `interrupt` 没生效，worker 会继续跑到自己结束。
-  罕见，且下次 `report` 时会被终态规则挡住，不会造成状态错乱。
+  它的后续 `report` 不会改动已停止的工单（`stopped` 只接受被 `done` 覆盖以外的任何改动都被拒），
+  所以状态不会错乱，但那个 worker 白跑一段。
+
+## 已知未覆盖
+
+- [ ] **MCP 工具不在 Router 的 deny 范围内**。`shell`/`edit`/`execute`/`subagent` 拦不住 MCP server
+      提供的写能力工具（filesystem、github 之类），因为那些动作按 server 名生成，插件无法通用枚举。
+      要锁死只能在 MCP 配置里对 Router 单独 deny，或不给它带写能力的 server。README 已写明这个边界。
 
 ## 需要时再做
 

@@ -55,8 +55,11 @@ export function applyReport(
   ticket: Ticket,
   report: { status: ReportStatus; message: string; at: number },
 ): Ticket {
-  if (isTerminal(ticket.state) && ticket.state !== report.status) {
-    if (report.status !== "failed") return ticket
+  if (isTerminal(ticket.state)) {
+    // 只有 done 允许被 failed 覆盖：worker 收尾时报错是有效信息。
+    // stopped 是人的决定，不能因为 worker 后补一句 failed 就翻案——
+    // 否则工单会跳成「待人拍板」并叫醒 Router，可能触发重派。
+    if (!(ticket.state === "done" && report.status === "failed")) return ticket
   }
   return {
     ...ticket,
@@ -95,6 +98,15 @@ export function withInput(
     updatedAt: input.at,
     inputs: next.slice(-MAX_INPUTS),
   }
+}
+
+/**
+ * 有人回答了 attention 上的问题：工单回到 open，继续推进。
+ * 只有 attention 会动，其余状态原样返回。
+ */
+export function reopenForInput(ticket: Ticket, now: number): Ticket {
+  if (ticket.state !== "attention") return ticket
+  return { ...ticket, state: "open", updatedAt: now }
 }
 
 /**

@@ -11,6 +11,11 @@ function describeError(error: unknown): string {
   return String(error)
 }
 
+/** host 在会话不存在时的报错措辞没有公开契约，只能按文本判断，判不出就不当「不存在」。 */
+function isNotFound(error: unknown): boolean {
+  return /not.?found|no such|missing|does not exist/i.test(describeError(error))
+}
+
 /**
  * 逐个检查未结束工单的 worker 会话。
  * 单个工单出错不影响其余，最后返回续跑与失败的计数。
@@ -31,7 +36,13 @@ export async function recoverTickets(
       let alive = true
       try {
         await ctx.session.get({ sessionID: ticket.workerSessionID as never })
-      } catch {
+      } catch (error) {
+        // 只有「确实不存在」才算工单失败。启动期的瞬时错误（host 忙、代理、网络）
+        // 不能把健康工单永久标 failed——failed 之后没有任何逻辑会再救它。
+        if (!isNotFound(error)) {
+          console.error(`[superagent] 恢复时查不到工单 ${ticket.id} 的会话（非 not-found，跳过）：`, describeError(error))
+          continue
+        }
         alive = false
       }
 

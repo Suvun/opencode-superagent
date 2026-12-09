@@ -125,6 +125,10 @@ To know whether a session is running, subscribe to the event stream instead:
 
 `resume` semantics are untested.
 
+`session.get` 对「不存在」的报错文本没有公开契约。`src/host/recover.ts` 用正则
+`not.?found|no such|missing|does not exist` 判断，判不出就跳过本轮而不是标失败——
+宁可这一轮不恢复，也不要把健康工单永久标成 failed（failed 之后没有逻辑会再救它）。
+
 ## Permissions
 
 `ctx.permission.assert({ sessionID, action, resources })` evaluates a session's

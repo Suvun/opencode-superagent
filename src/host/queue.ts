@@ -81,7 +81,6 @@ export function startQueue(ctx: Ctx, options?: { readonly intervalMs?: number })
           } else {
             await wake(ctx, effect.sessionID, effect.text)
           }
-          await removeEffect(ctx.storage, effect.id)
         } catch (error) {
           const message = describeError(error)
           const next = failed(effect, Date.now(), message)
@@ -106,6 +105,14 @@ export function startQueue(ctx: Ctx, options?: { readonly intervalMs?: number })
               }
             }
           }
+          continue
+        }
+
+        // 投递已经生效，删除失败只能记日志：算成投递失败会重复投一次。
+        try {
+          await removeEffect(ctx.storage, effect.id)
+        } catch (error) {
+          console.error(`[superagent] 投递已生效但记录没删掉，可能重复一次：id=${effect.id}`, describeError(error))
         }
       }
     } catch (error) {

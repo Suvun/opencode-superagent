@@ -1,10 +1,17 @@
 import { describe, expect, it } from "vitest"
 
 import { due, failed, isDead, MAX_ATTEMPTS, newEffect, revive } from "../src/core/effects.js"
-import { markAttention, openTicket } from "../src/core/tickets.js"
+import {
+  applyReport,
+  markAttention,
+  openTicket,
+  reopenForInput,
+  stopTicket,
+} from "../src/core/tickets.js"
+import type { Ticket, TicketState } from "../src/core/types.js"
 
-const baseTicket = (state: "open" | "attention" | "done" = "open") => {
-  const ticket = openTicket({
+const ticketIn = (state: TicketState): Ticket => {
+  const base = openTicket({
     id: "T-extras",
     title: "t",
     request: "r",
@@ -12,7 +19,7 @@ const baseTicket = (state: "open" | "attention" | "done" = "open") => {
     workerSessionID: "w",
     now: 1,
   })
-  return state === "open" ? ticket : { ...ticket, state }
+  return { ...base, state }
 }
 
 const deadEffect = () => {
@@ -54,7 +61,7 @@ describe("revive", () => {
 
 describe("markAttention", () => {
   it("未结束的工单被拉到 attention 并带上原因", () => {
-    const next = markAttention(baseTicket("open"), 9, "投递失败")
+    const next = markAttention(ticketIn("open"), 9, "投递失败")
     expect(next.state).toBe("attention")
     expect(next.report?.status).toBe("question")
     expect(next.report?.message).toBe("投递失败")
@@ -62,7 +69,48 @@ describe("markAttention", () => {
   })
 
   it("已经结束的工单不动", () => {
-    const done = baseTicket("done")
+    const done = ticketIn("done")
     expect(markAttention(done, 9, "x")).toBe(done)
+  })
+})
+
+describe("reopenForInput", () => {
+  it("attention 回到 open", () => {
+    const next = reopenForInput(ticketIn("attention"), 9)
+    expect(next.state).toBe("open")
+    expect(next.updatedAt).toBe(9)
+  })
+
+  it("其余状态原样返回", () => {
+    for (const state of ["open", "done", "failed", "stopped"] as const) {
+      const ticket = ticketIn(state)
+      expect(reopenForInput(ticket, 9)).toBe(ticket)
+    }
+  })
+})
+
+describe("终态工单的报告规则", () => {
+  it("stopped 不会被 worker 后补的 failed 翻案", () => {
+    const stopped = stopTicket(ticketIn("open"), 5)
+    const next = applyReport(stopped, { status: "failed", message: "收尾报错", at: 6 })
+    expect(next).toBe(stopped)
+    expect(next.state).toBe("stopped")
+  })
+
+  it("stopped 也不会被 done 改动", () => {
+    const stopped = stopTicket(ticketIn("open"), 5)
+    expect(applyReport(stopped, { status: "done", message: "好了", at: 6 })).toBe(stopped)
+  })
+
+  it("done 允许被 failed 覆盖", () => {
+    const done = ticketIn("done")
+    const next = applyReport(done, { status: "failed", message: "其实是坏的", at: 6 })
+    expect(next.state).toBe("failed")
+    expect(next.report?.status).toBe("failed")
+  })
+
+  it("failed 之后不再变", () => {
+    const failedTicket = ticketIn("failed")
+    expect(applyReport(failedTicket, { status: "done", message: "其实好了", at: 6 })).toBe(failedTicket)
   })
 })

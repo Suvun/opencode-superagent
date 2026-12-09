@@ -29,7 +29,14 @@ export async function spawnWorker(ctx: Ctx, spec: WorkerSpec): Promise<string> {
   })
   const workerSessionID = created.id as string
 
-  await ctx.session.prompt({ sessionID: workerSessionID as never, text: spec.assignment })
+  try {
+    await ctx.session.prompt({ sessionID: workerSessionID as never, text: spec.assignment })
+  } catch (error) {
+    // 会话建好但派不出去：清掉，别留一个没有任何工单认领的 worker。
+    await ctx.session.interrupt({ sessionID: workerSessionID as never }).catch(() => {})
+    await ctx.session.remove({ sessionID: workerSessionID as never }).catch(() => {})
+    throw error
+  }
   return workerSessionID
 }
 
