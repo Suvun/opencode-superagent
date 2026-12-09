@@ -10,8 +10,19 @@
  */
 import { Plugin } from "@opencode/plugin"
 
-import { applyReport, formatReport, isUrgent, newTicketID, openTicket, stopTicket } from "./core/tickets.js"
+import {
+  applyReport,
+  formatReport,
+  isDuplicateDelivery,
+  isUrgent,
+  newTicketID,
+  openTicket,
+  reportKey,
+  stopTicket,
+  withDelivery,
+} from "./core/tickets.js"
 import { isTerminal, needsPerson, type ReportStatus, type Ticket } from "./core/types.js"
+import { parseModelRef, type ModelRef } from "./host/models.js"
 import { ensureRouter, ROUTER_TITLE } from "./host/router.js"
 import { notifyQuietly, spawnWorker, wake, type Ctx } from "./host/sessions.js"
 import { findByWorkerSession, getTicket, listTickets, saveTicket } from "./host/store.js"
@@ -35,6 +46,20 @@ function renderTicket(ticket: Ticket): string {
   return lines.join("\n")
 }
 
+interface Config {
+  /** 便宜模型：Router 只做分派和转述 */
+  readonly routerModel?: ModelRef
+  /** 干活用的模型，省略则用宿主默认 */
+  readonly workerModel?: ModelRef
+}
+
+function readConfig(ctx: Ctx): Config {
+  return {
+    routerModel: parseModelRef(ctx.options.routerModel),
+    workerModel: parseModelRef(ctx.options.workerModel),
+  }
+}
+
 async function registerRouterAgent(ctx: Ctx): Promise<void> {
   await ctx.agent.transform((editor) => {
     editor.update(ROUTER_AGENT_ID, (agent) => {
@@ -51,7 +76,7 @@ async function registerRouterAgent(ctx: Ctx): Promise<void> {
   })
 }
 
-async function registerTools(ctx: Ctx): Promise<void> {
+async function registerTools(ctx: Ctx, config: Config): Promise<void> {
   await ctx.tool.transform((editor) => {
     editor.namespace({
       name: "superagent",
@@ -102,6 +127,7 @@ async function registerTools(ctx: Ctx): Promise<void> {
             title: `${ticketID} ${title}`,
             assignment: workerAssignment({ ticketID, title, request }),
             agent,
+            ...(config.workerModel ? { model: config.workerModel } : {}),
           })
         } catch (error) {
           return json(`派单失败：${error instanceof Error ? error.message : String(error)}`)
@@ -215,8 +241,16 @@ async function registerTools(ctx: Ctx): Promise<void> {
         if (!ticket) return json("这个会话没有对应的工单，report 只能由被派单的 worker 调用。")
 
         const now = Date.now()
-        const next = applyReport(ticket, { status, message, at: now })
+        const key = reportKey(status, message)
+        const duplicate = isDuplicateDelivery(ticket, key)
+
+        const next = withDelivery(applyReport(ticket, { status, message, at: now }), key)
         await saveTicket(ctx.storage, next)
+
+        // 重试会重复调用 report，同一个内容不再吵 Router 一次。
+        if (duplicate) {
+          return json(`已记录（${status}），内容与上次相同，未重复投递。`)
+        }
 
         const text = formatReport(next, message, status)
         if (isUrgent(status)) {
@@ -234,12 +268,14 @@ async function registerTools(ctx: Ctx): Promise<void> {
 export default Plugin.define({
   id: "superagent",
   async setup(ctx) {
+    const config = readConfig(ctx)
+
     await registerRouterAgent(ctx)
-    await registerTools(ctx)
+    await registerTools(ctx, config)
 
     // 固定 id 的 Router 会话：有就复用，没有就建。用户在会话列表里永远能看到它。
     try {
-      await ensureRouter(ctx)
+      await ensureRouter(ctx, { model: config.routerModel })
     } catch (error) {
       console.error(`[superagent] 无法创建 ${ROUTER_TITLE} 会话：`, error)
     }

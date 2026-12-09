@@ -32,6 +32,30 @@ src/
 Router 会话的 id 由工作区目录哈希派生（`ses_superagent_router_<hash>`），
 有就复用、没有就建，不需要任何会话登记表。
 
+## 配置
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "./",
+      "options": {
+        "routerModel": "anthropic/claude-haiku-4-5",
+        "workerModel": "anthropic/claude-sonnet-5"
+      }
+    }
+  ]
+}
+```
+
+两个都可省略，省略就用宿主默认。Router 用便宜模型是文章的建议——它只做分派和转述，
+不值得用最强的模型；worker 才是决定产出质量的那一层。
+
+## 汇报去重
+
+worker 重试会重复调 `report`。`ticketID + status + 正文` 算一个指纹，同样的内容只投递一次，
+内容变了照常投递。`done` 之后的 `failed` 不会被吞掉。
+
 ## 怎么验
 
 ```sh

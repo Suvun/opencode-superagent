@@ -12,6 +12,8 @@ export interface WorkerSpec {
   readonly assignment: string
   /** Agent used by the worker session; defaults to the host's `build`. */
   readonly agent?: string
+  /** Model for this worker; omitted means the host default. */
+  readonly model?: { providerID: string; id: string }
 }
 
 /**
@@ -23,6 +25,7 @@ export async function spawnWorker(ctx: Ctx, spec: WorkerSpec): Promise<string> {
     parentID: spec.parentSessionID as never,
     title: spec.title,
     ...(spec.agent ? { agent: spec.agent as never } : {}),
+    ...(spec.model ? { model: spec.model as never } : {}),
   })
   const workerSessionID = created.id as string
 

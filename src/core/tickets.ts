@@ -66,6 +66,24 @@ export function applyReport(
   }
 }
 
+/**
+ * Fingerprint of one report's content. Two reports with the same status and
+ * text count as the same delivery, so a retried tool call does not wake the
+ * Router twice.
+ */
+export function reportKey(status: ReportStatus, message: string): string {
+  return `${status}\u0000${message}`
+}
+
+/** True when this exact report has already been relayed to the Router. */
+export function isDuplicateDelivery(ticket: Ticket, key: string): boolean {
+  return ticket.lastDelivery === key
+}
+
+export function withDelivery(ticket: Ticket, key: string): Ticket {
+  return { ...ticket, lastDelivery: key }
+}
+
 export function stopTicket(ticket: Ticket, now: number): Ticket {
   if (isTerminal(ticket.state)) return ticket
   return { ...ticket, state: "stopped", updatedAt: now }

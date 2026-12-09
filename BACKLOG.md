@@ -6,8 +6,9 @@
 
 - [ ] **端到端跑通**：`delegate` → worker 真的干完 → `report` → Router 被叫醒并转述。
       判据：一次真实会话里，Router 收到「已完成」并复述产出位置。当前被 provider 不通挡住。
-- [ ] **验证 Router 权限真的生效**：`super-router` 的 `shell/edit/execute: deny` 是否真的拦住工具。
-      判据：让 Router 试着跑 `ls`，得到拒绝而不是执行结果。
+- [x] **验证 Router 权限真的生效**。用 `ctx.permission.assert` 离线断言：
+      `shell` / `edit` / `execute` 三项均返回 `Permission denied`，对照组 allow 正常放行。
+      注意这是权限层的验证，不是真让 Router 跑一次 `ls`。
 - [ ] **验证 parentID 分组**：worker 会话在 UI 里是否挂在 Router 下面。判据：截图或 session list 里能看到层级。
 
 ## 下一步：让它更像 super agent
@@ -20,6 +21,8 @@
 - [ ] **worker 崩溃/静默检测**。现在 worker 卡住没人知道。
       判据：worker 超过 N 分钟无输出，Router 收到一条提示。
 - [ ] **重试与重派**。`stop_ticket` 之后能不能原样重派，而不是重新描述一遍。
+- [ ] **给 core 加单元测试**。`tickets.ts` 是纯函数，用 tsc 编到临时目录再 node 跑即可，
+      目前只有一次性脚本验证过去重逻辑。
 - [ ] **汇报截断**。worker 汇报可能很长，Router 上下文会被灌满。需要 Spill：只给摘要 + ticket_detail 读全文。
 
 ## 信道（做完主干再接）

@@ -101,13 +101,32 @@ Built-in: `edit`, `shell`, `read`, `external_directory`, `execute`, `skill`,
 `subagent`, plus `opencode_*` for MCP resources. V1 names (`bash`, `task`) are
 gone.
 
+## Permissions
+
+`ctx.permission.assert({ sessionID, action, resources })` evaluates a session's
+ruleset without needing a model turn. A `deny` rule rejects immediately with
+`Tool.Error: Permission denied: <action>` — it does **not** prompt.
+
+Verified on the Router session created by this plugin:
+
+| action | result |
+| --- | --- |
+| `shell` | `Permission denied: shell` |
+| `edit` | `Permission denied: edit` |
+| `execute` | `Permission denied: execute` |
+
+Control: a session created with `{ action: "probe_ok", effect: "allow" }`
+resolves `assert` normally, so the check discriminates rather than always
+rejecting.
+
+`session.switchModel({ sessionID, model: { providerID, id } })` resolves.
+
 ## Not verified yet
 
 - End-to-end `delegate → worker runs → report → router wakes`. The configured
   provider (`192.168.1.200`) was unreachable during setup, so no real model turn
   ran.
-- Whether `agent.permissions` with `shell: deny` actually blocks the shell tool
-  at runtime. The schema accepted it; enforcement is untested.
 - Whether prompting a parent session from inside a child's tool call can
   deadlock.
 - Whether `parentID` visibly groups children in the TUI sidebar.
+- Whether `create({ model })` on a worker session actually pins that model.

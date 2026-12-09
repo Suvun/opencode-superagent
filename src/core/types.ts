@@ -27,6 +27,11 @@ export interface Ticket {
   readonly updatedAt: number
   /** 最近一次 worker 汇报 */
   readonly report?: ReportSummary
+  /**
+   * 最近一次投递给 Router 的汇报内容指纹。用来挡住重试造成的重复投递，
+   * 而不是挡住内容不同的同类汇报。
+   */
+  readonly lastDelivery?: string
 }
 
 export interface ReportSummary {
