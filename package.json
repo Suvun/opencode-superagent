@@ -1,0 +1,22 @@
+{
+  "name": "opencode-superagent",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "A Router/Worker super-agent skeleton for OpenCode: one dispatcher session, one isolated session per ticket.",
+  "main": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "^2.5.0",
+    "@types/node": "^22.20.7",
+    "typescript": "^5.9.3"
+  }
+}

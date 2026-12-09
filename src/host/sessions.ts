@@ -1,0 +1,45 @@
+/**
+ * The only module that talks to the OpenCode session API. Everything above it
+ * deals in plain ids and strings.
+ */
+import { Plugin } from "@opencode/plugin"
+
+export type Ctx = Plugin.Context
+
+export interface WorkerSpec {
+  readonly parentSessionID: string
+  readonly title: string
+  readonly assignment: string
+  /** Agent used by the worker session; defaults to the host's `build`. */
+  readonly agent?: string
+}
+
+/**
+ * Create a worker session as a child of the router session and hand it the
+ * assignment. The child link keeps workers grouped under the router in the UI.
+ */
+export async function spawnWorker(ctx: Ctx, spec: WorkerSpec): Promise<string> {
+  const created = await ctx.session.create({
+    parentID: spec.parentSessionID as never,
+    title: spec.title,
+    ...(spec.agent ? { agent: spec.agent as never } : {}),
+  })
+  const workerSessionID = created.id as string
+
+  await ctx.session.prompt({ sessionID: workerSessionID as never, text: spec.assignment })
+  return workerSessionID
+}
+
+/** Deliver a message and start the session's turn if it is idle. */
+export async function wake(ctx: Ctx, sessionID: string, text: string): Promise<void> {
+  await ctx.session.prompt({
+    sessionID: sessionID as never,
+    text,
+    delivery: "queue",
+  })
+}
+
+/** Deliver context without starting a turn. */
+export async function notifyQuietly(ctx: Ctx, sessionID: string, text: string): Promise<void> {
+  await ctx.session.synthetic({ sessionID: sessionID as never, text })
+}

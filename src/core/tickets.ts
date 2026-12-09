@@ -1,0 +1,89 @@
+/**
+ * Pure ticket transitions: no I/O, no host API. Every function takes what it
+ * needs and returns new values, so the rules are testable without OpenCode.
+ */
+import { isTerminal, type ReportStatus, type Ticket, type TicketState } from "./types.js"
+
+const ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+function randomSuffix(length: number): string {
+  let out = ""
+  for (let i = 0; i < length; i += 1) {
+    out += ALPHABET[Math.floor(Math.random() * ALPHABET.length)]
+  }
+  return out
+}
+
+export function newTicketID(now: number): string {
+  return `T-${now.toString(36)}${randomSuffix(3)}`
+}
+
+export interface OpenTicketInput {
+  readonly id: string
+  readonly title: string
+  readonly request: string
+  readonly parentSessionID: string
+  readonly workerSessionID: string
+  readonly now: number
+}
+
+export function openTicket(input: OpenTicketInput): Ticket {
+  return {
+    id: input.id,
+    title: input.title,
+    request: input.request,
+    parentSessionID: input.parentSessionID,
+    workerSessionID: input.workerSessionID,
+    state: "open",
+    createdAt: input.now,
+    updatedAt: input.now,
+  }
+}
+
+const STATE_AFTER: Record<ReportStatus, TicketState> = {
+  progress: "open",
+  question: "attention",
+  done: "done",
+  failed: "failed",
+}
+
+/**
+ * Apply a worker report. A terminal ticket ignores further reports except a
+ * failure, which must never be swallowed silently.
+ */
+export function applyReport(
+  ticket: Ticket,
+  report: { status: ReportStatus; message: string; at: number },
+): Ticket {
+  if (isTerminal(ticket.state) && ticket.state !== report.status) {
+    if (report.status !== "failed") return ticket
+  }
+  return {
+    ...ticket,
+    state: STATE_AFTER[report.status],
+    updatedAt: report.at,
+    report: { status: report.status, message: report.message, at: report.at },
+  }
+}
+
+export function stopTicket(ticket: Ticket, now: number): Ticket {
+  if (isTerminal(ticket.state)) return ticket
+  return { ...ticket, state: "stopped", updatedAt: now }
+}
+
+/** True when the message must interrupt the Router instead of waiting. */
+export function isUrgent(status: ReportStatus): boolean {
+  return status === "question" || status === "failed" || status === "done"
+}
+
+export function formatReport(ticket: Ticket, message: string, status: ReportStatus): string {
+  const label =
+    status === "question"
+      ? "需要你决定"
+      : status === "done"
+        ? "已完成"
+        : status === "failed"
+          ? "失败了"
+          : "进展"
+  return [`[${ticket.id}｜${ticket.title}] ${label}`, message].join("\n")
+}

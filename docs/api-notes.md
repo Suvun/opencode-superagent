@@ -1,0 +1,102 @@
+# OpenCode V2 API notes (verified)
+
+Everything here was checked against a running host, not read off the docs.
+Host: OpenCode v2.5.0, `@opencode/plugin` 2.5.0, macOS.
+
+## How to probe
+
+```sh
+# local plugin dir: opencode.json  { "plugins": ["./"] }
+/Applications/OpenCode.app/Contents/Resources/opencode-cli \
+  run "ok" --standalone -m anthropic/claude-haiku-4-5
+```
+
+Use a model that hangs (e.g. an unreachable LAN provider) when you want the
+process to stay alive long enough to write a probe file; a bogus model drains
+and shuts down in a few seconds.
+
+## Session API
+
+`ctx.session.create(input?)` → `Session.Info`
+
+```ts
+SessionCreateInput = {
+  id?, parentID?, title?, agent?, model?, location?, metadata?, permissions?
+}
+Session.Info = { id, projectID, cost, tokens, time, title, location }
+```
+
+- `id` is `ses_...`. There is **no** `directory` field; location is an object.
+- `parentID` links a child session; used here to group workers under the router.
+- `permissions` takes a `Ruleset`: `[{ action, resource, effect: "allow"|"deny"|"ask" }]`.
+
+`ctx.session.move({ sessionID, directory, delivery? })` → void. Verified.
+
+`ctx.session.prompt({ sessionID, text, delivery?, resume?, files?, agents?, skills?, metadata? })`
+→ `SessionInbox.User`. `delivery` is `"steer" | "queue"`.
+
+`ctx.session.synthetic({ sessionID, text, description?, delivery?, resume? })`
+→ `SessionInbox.Synthetic`. Default delivery observed: `"steer"`.
+This is the "inject without starting a turn" primitive.
+
+`ctx.session.interrupt({ sessionID })`, `remove({ sessionID })`,
+`instructions.entry.put({ sessionID, key, value })` — all verified.
+
+## Tools
+
+```ts
+await ctx.tool.transform((editor) => {
+  editor.namespace({ name: "superagent", description: "..." })
+  editor.add({
+    name: "delegate",
+    description: "...",
+    input: { type: "object", properties: { ... }, required: [...], additionalProperties: false },
+    options: { namespace: "superagent" },   // ← required for the prefix
+    execute: async (input, context) => ({ content: "..." }),
+  })
+})
+```
+
+- **`editor.namespace(...)` alone does not prefix anything.** Without
+  `options: { namespace: "superagent" }` the tool keeps its bare name
+  (`delegate`, `report`), which risks collisions. With it the effective id is
+  `superagent_delegate`.
+- `input` accepts a plain JSON Schema, an Effect `Schema`, or a Standard Schema.
+- `execute(input, context)` returns `{ content: string | Content[] }`.
+  `context` carries `sessionID`, `agent`, `messageID`, `id`, `signal`, `progress`.
+- Tools are visible in `ctx.tool.list()` only after the transform has been
+  applied; reading immediately in `setup` can come back empty.
+
+## Agents
+
+`ctx.agent.list()` → **`{ location, data }`**, not a bare array.
+
+`editor.update(id, fn)` creates the agent when the id is absent:
+
+```ts
+editor.update("super-router", (agent) => {
+  agent.description = "..."
+  agent.mode = "primary"          // "primary" | "subagent" | "all"
+  agent.system = "..."
+  agent.permissions = [{ action: "shell", resource: "*", effect: "deny" }]
+})
+```
+
+Verified: the agent appears in `agent.list().data`.
+
+## Permission actions (V2)
+
+Built-in: `edit`, `shell`, `read`, `external_directory`, `execute`, `skill`,
+`subagent`, plus `opencode_*` for MCP resources. V1 names (`bash`, `task`) are
+gone.
+
+## Not verified yet
+
+- End-to-end `delegate → worker runs → report → router wakes`. The configured
+  provider (`192.168.1.200`) was unreachable during setup, so no real model turn
+  ran.
+- Whether `agent.permissions` with `shell: deny` actually blocks the shell tool
+  at runtime. The schema accepted it; enforcement is untested.
+- Whether prompting a parent session from inside a child's tool call can
+  deadlock.
+- Whether `parentID` visibly groups children in the TUI sidebar.

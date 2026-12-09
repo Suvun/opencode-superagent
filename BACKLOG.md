@@ -1,0 +1,52 @@
+# Backlog
+
+按"值不值得做"排序，不是按"好不好做"。每项写清验收判据。
+
+## 必须先做完的（v0 收尾）
+
+- [ ] **端到端跑通**：`delegate` → worker 真的干完 → `report` → Router 被叫醒并转述。
+      判据：一次真实会话里，Router 收到「已完成」并复述产出位置。当前被 provider 不通挡住。
+- [ ] **验证 Router 权限真的生效**：`super-router` 的 `shell/edit/execute: deny` 是否真的拦住工具。
+      判据：让 Router 试着跑 `ls`，得到拒绝而不是执行结果。
+- [ ] **验证 parentID 分组**：worker 会话在 UI 里是否挂在 Router 下面。判据：截图或 session list 里能看到层级。
+
+## 下一步：让它更像 super agent
+
+- [ ] **Router 独立受限会话**。现在 Router 是用户自己选的会话，权限靠 agent 定义。
+      要做成插件自己创建、固定 id、用户只能从入口进。需要先解决"怎么把用户导过去"。
+- [ ] **ack**：派单后 Router 立刻回一句，而不是让用户干等 worker 跑完。
+      判据：派单后 1 秒内看到「已派给 T-xxx」。
+- [ ] **worker 崩溃/静默检测**。现在 worker 卡住没人知道。
+      判据：worker 超过 N 分钟无输出，Router 收到一条提示。
+- [ ] **重试与重派**。`stop_ticket` 之后能不能原样重派，而不是重新描述一遍。
+- [ ] **汇报截断**。worker 汇报可能很长，Router 上下文会被灌满。需要 Spill：只给摘要 + ticket_detail 读全文。
+
+## 信道（做完主干再接）
+
+- [ ] **IM 入口**。Telegram 长轮询优先（不需要公网/备案/企业审批）。
+      判据：在 Telegram 里发一句，Router 派单，结果回到同一个对话。
+- [ ] **`reply_to_channel` 工具**。Router 的输出要能写到指定信道，而不是只发在自己会话里。
+      这是接 IM 的前置。
+- [ ] **GitHub 事件源**。轮询 PR/Issue 评论与 CI，包装成 Trigger。
+      注意：接了就必然要处理"本地缓存和 GitHub 真实状态不一致"，这是最容易埋 bug 的地方。
+- [ ] **手机端**。零开发：`opencode pair --remote`，Router 会话直接出现在手机客户端里。
+
+## 主动能力（文章第 3 节，最贵也最容易烦人）
+
+- [ ] **两级过滤**：程序层白名单 fast path → 模型层 slow path。
+- [ ] **订阅与直通**：thread → session 映射，已归属的后续事件不经过 Router。
+- [ ] **投机执行**：后台先试，有价值才交付。
+
+## 多平台（明确不做，但记下结论）
+
+- [ ] **不要在 v1 之前碰**。原因见 docs/api-notes.md 与对话记录：
+      三家 API 都在快速变动（opencode V1→V2 破坏性变更、Claude Code mods 要 v2.1.287+、
+      Codex MultiAgentV2 还在换代），维护成本是 3 倍，而收益是"每个平台一个较差版本"。
+      如果真要做，形态应该是**独立控制平面**（Router 是进程，不是某个 harness 里的会话），
+      而不是一个插件。
+
+## 明确不做
+
+- 任务板 / DAG 依赖（那是另一类产品，见 opencode-ensemble）
+- 自动 merge
+- 多人权限体系
