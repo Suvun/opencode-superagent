@@ -26,8 +26,11 @@ src/
 ## 怎么用
 
 1. 在本仓库根目录打开 OpenCode（`opencode.json` 已经指向 `"./"` 作为本地插件）
-2. 选 `super-router` agent
+2. 侧边栏里会一直有一个标题为 **⚡ Super Router** 的会话，它就是 Router，点进去说话
 3. 说你要干什么，它会 `delegate` 出去；worker 在子会话里干活，`report` 回来
+
+Router 会话的 id 由工作区目录哈希派生（`ses_superagent_router_<hash>`），
+有就复用、没有就建，不需要任何会话登记表。
 
 ## 怎么验
 

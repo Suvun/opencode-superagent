@@ -12,6 +12,7 @@ import { Plugin } from "@opencode/plugin"
 
 import { applyReport, formatReport, isUrgent, newTicketID, openTicket, stopTicket } from "./core/tickets.js"
 import { isTerminal, needsPerson, type ReportStatus, type Ticket } from "./core/types.js"
+import { ensureRouter, ROUTER_TITLE } from "./host/router.js"
 import { notifyQuietly, spawnWorker, wake, type Ctx } from "./host/sessions.js"
 import { findByWorkerSession, getTicket, listTickets, saveTicket } from "./host/store.js"
 import { ROUTER_AGENT_ID, ROUTER_SYSTEM, workerAssignment } from "./prompts.js"
@@ -235,6 +236,13 @@ export default Plugin.define({
   async setup(ctx) {
     await registerRouterAgent(ctx)
     await registerTools(ctx)
+
+    // 固定 id 的 Router 会话：有就复用，没有就建。用户在会话列表里永远能看到它。
+    try {
+      await ensureRouter(ctx)
+    } catch (error) {
+      console.error(`[superagent] 无法创建 ${ROUTER_TITLE} 会话：`, error)
+    }
 
     return async () => {
       // Registrations are disposed by the host on unload; nothing to release.

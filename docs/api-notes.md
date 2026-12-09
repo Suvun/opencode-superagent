@@ -42,6 +42,17 @@ This is the "inject without starting a turn" primitive.
 `ctx.session.interrupt({ sessionID })`, `remove({ sessionID })`,
 `instructions.entry.put({ sessionID, key, value })` — all verified.
 
+## Fixed session ids
+
+`session.create({ id: "ses_..." })` **honours the id you pass**; it does not
+require a generated one. `session.get({ sessionID })` finds it by that id, and
+creating a second session with the same id is refused. This makes
+"derive the id from the workspace, look it up, create if missing" viable
+without any separate registry of session ids.
+
+`session.list({ directory, limit })` returns sessions for a project; the
+Router session is identified by its derived id, not by title.
+
 ## Tools
 
 ```ts
