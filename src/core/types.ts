@@ -14,6 +14,14 @@ export type TicketState =
 
 export type ReportStatus = "progress" | "question" | "done" | "failed"
 
+/** One message pushed into a running worker, from the Router or from a person. */
+export interface InputRecord {
+  readonly at: number
+  readonly text: string
+  readonly from: "router" | "person"
+  readonly urgent: boolean
+}
+
 export interface Ticket {
   readonly id: string
   readonly title: string
@@ -32,6 +40,8 @@ export interface Ticket {
    * 而不是挡住内容不同的同类汇报。
    */
   readonly lastDelivery?: string
+  /** 最近 20 条投进 worker 的输入 */
+  readonly inputs?: readonly InputRecord[]
 }
 
 export interface ReportSummary {
@@ -39,6 +49,8 @@ export interface ReportSummary {
   readonly message: string
   readonly at: number
 }
+
+export const MAX_INPUTS = 20
 
 export const isTerminal = (state: TicketState): boolean =>
   state === "done" || state === "failed" || state === "stopped"

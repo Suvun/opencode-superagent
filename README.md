@@ -2,26 +2,8 @@
 
 OpenCode 上的 Router/Worker 骨架：一个只派单不干活的 Router，每个任务一个独立 worker 会话。
 
-灵感来自 DeepSeek Harness 团队的《Super-agent 设计探索》。这里只实现它的**双层架构 + 工单生命周期**，
-其余（事件驱动、主动、存算分离、跨设备）都在 [BACKLOG.md](./BACKLOG.md) 里排队。
-
-## 现在有什么
-
-```
-src/
-├── core/           纯领域逻辑，不含任何 OpenCode API
-│   ├── types.ts    Ticket / 状态
-│   └── tickets.ts  状态迁移：派单、汇报、终止
-├── host/           唯一接触 OpenCode API 的一层
-│   ├── store.ts    工单持久化（ctx.storage）
-│   └── sessions.ts 建会话 / 唤醒 / 静默注入
-├── prompts.ts      Router 与 worker 的提示词
-└── index.ts        注册 agent 与 5 个工具
-```
-
-- `super-router` agent：`shell` / `edit` / `execute` 权限直接 deny，**结构上不能动手**
-- 工具 `superagent_delegate` / `_tickets` / `_ticket_detail` / `_stop_ticket` / `_report`
-- 工单状态：`open` → `attention` / `done` / `failed` / `stopped`
+灵感来自 DeepSeek Harness 团队的《Super-agent 设计探索》。这里实现的是它的**双层架构 + 工单生命周期 + 可靠投递**，
+其余（事件源、主动、存算分离、跨设备）都在 [BACKLOG.md](./BACKLOG.md) 里排队。
 
 ## 安装
 
@@ -37,12 +19,11 @@ opencode plugin add github:starCarlos/opencode-superagent
 
 ## 怎么用
 
-1. 在本仓库根目录打开 OpenCode（`opencode.json` 已经指向 `"./"` 作为本地插件）
-2. 侧边栏里会一直有一个标题为 **⚡ Super Router** 的会话，它就是 Router，点进去说话
-3. 说你要干什么，它会 `delegate` 出去；worker 在子会话里干活，`report` 回来
+1. 侧边栏里一直有一个标题为 **⚡ Super Router** 的会话，点进去说话
+2. 它把任务 `delegate` 出去，worker 在子会话里干活
+3. worker 用 `report` 汇报，Router 转述给你
 
-Router 会话的 id 由工作区目录哈希派生（`ses_superagent_router_<hash>`），
-有就复用、没有就建，不需要任何会话登记表。
+Router 会话的 id 由工作区目录哈希派生（`ses_superagent_router_<hash>`），有就复用、没有就建。
 
 ## 配置
 
@@ -53,32 +34,81 @@ Router 会话的 id 由工作区目录哈希派生（`ses_superagent_router_<has
       "package": "./",
       "options": {
         "routerModel": "anthropic/claude-haiku-4-5",
-        "workerModel": "anthropic/claude-sonnet-5"
+        "workerModel": "anthropic/claude-sonnet-5",
+        "maxWorkers": 4,
+        "reportLimit": 1200
       }
     }
   ]
 }
 ```
 
-两个都可省略，省略就用宿主默认。Router 用便宜模型是文章的建议——它只做分派和转述，
-不值得用最强的模型；worker 才是决定产出质量的那一层。
+| 选项 | 默认 | 说明 |
+|---|---|---|
+| `routerModel` | 宿主默认 | Router 用便宜模型。它只做分派和转述，不值得用最强的 |
+| `workerModel` | 宿主默认 | worker 用强模型，这一层决定产出质量 |
+| `maxWorkers` | 4 | 同时最多几个任务在跑；满了 `delegate` 会拒绝并列出占用者 |
+| `reportLimit` | 1200 | 汇报投给 Router 时的正文上限，超出截断，全文留在工单里 |
 
-## 汇报去重
+## 工具
 
-worker 重试会重复调 `report`。`ticketID + status + 正文` 算一个指纹，同样的内容只投递一次，
-内容变了照常投递。`done` 之后的 `failed` 不会被吞掉。
+| 工具 | 谁用 | 做什么 |
+|---|---|---|
+| `superagent_delegate` | Router | 派单，立刻返回，不等待 |
+| `superagent_tickets` | 都能用 | 列出工单 |
+| `superagent_ticket_detail` | 都能用 | 单个工单全文，含汇报原文和投递过的输入 |
+| `superagent_stop_ticket` | Router | 终止工单并中断 worker，如实说明有没有真打断 |
+| `superagent_tell` | Router | 往正在跑的任务里补话，不打断当前这一步 |
+| `superagent_pause` | Router | 全局暂停/恢复派单与投递 |
+| `superagent_health` | Router | 并发占用、队列积压、失败投递、是否需要人 |
+| `superagent_report` | worker | 汇报，四种状态 |
+
+## 几个不只是接线的地方
+
+**投递是持久队列，不是一次调用。**
+`report` / `tell` / 恢复消息都先落盘成 Effect，再由 2 秒一轮的队列真的送进会话。失败按 2s→4s→8s→16s→60s 退避重试，
+5 次放弃。放弃的**不删除**，留在存储里给 `superagent_health` 看。暂停时队列挂起，不投也不丢。
+
+**汇报去重 + 截断。**
+`status + 正文` 算指纹，重试造成的重复汇报只投一次，内容变了照常投。投给 Router 的正文超过 `reportLimit` 会截断，
+并提示用 `ticket_detail` 看全文——这是文章里 Inline & Spill 的最小版本。
+
+**重启后会续跑。**
+启动时扫描 `open` 状态的工单：worker 会话还在就投一条「进程重启过，接着做」；会话没了就标 failed。
+`attention`（等人拍板）的不恢复——自动唤醒等于替人做了决定。
+
+**Router 结构上不能动手。**
+`shell` / `edit` / `execute` 三个权限动作直接 deny，不是靠提示词劝。opencode 的 agent 没有工具白名单字段，
+权限是唯一等价手段（DSH 用的是工具白名单）。
+
+## 结构
+
+```
+src/
+├── core/           纯领域逻辑，不含任何 OpenCode API
+│   ├── types.ts    Ticket / Input / 状态
+│   ├── tickets.ts  状态迁移、去重指纹、恢复说明
+│   ├── effects.ts  投递队列的退避与到期选择
+│   └── spill.ts    截断
+├── host/           唯一接触 OpenCode API 的一层
+│   ├── store.ts    工单 / 队列 / 暂停状态
+│   ├── sessions.ts 建会话、唤醒、静默注入
+│   ├── router.ts   固定 id 的 Router 会话
+│   ├── queue.ts    持久队列的排空循环
+│   ├── recover.ts  重启恢复
+│   └── models.ts   `provider/model` 解析
+├── prompts.ts      Router 与 worker 的提示词
+└── index.ts        注册 agent 与 8 个工具
+```
+
+`core/` 不 import `host/`，也不做 I/O。以后要换宿主，切这一刀。
 
 ## 怎么验
 
 ```sh
 pnpm typecheck
+pnpm test
 ```
 
-已验证的和**未验证**的都在 [docs/api-notes.md](./docs/api-notes.md)，别把它当成都跑通了。
-
-## 关键设计取舍
-
-- **Router 不干活是结构性的，不是提示词劝的。** 靠 agent 权限 deny，而不是靠 system prompt。
-- **worker 不直接和用户说话。** 汇报回 Router，由 Router 统一转述。多个 worker 各自回话会让人疯。
-- **工单是状态机，不是任务板。** 只有 `open/attention/done/failed/stopped` 五态，没有 DAG 依赖。
-- **core 与 host 分目录**，不写 adapter 接口。以后真要移植，从这里切。
+**已验证的和未验证的分开写在 [docs/api-notes.md](./docs/api-notes.md)**，别把它当成都跑通了。
+端到端那条链（派单→worker 跑→汇报→Router 醒）还没有在真实模型上跑过。

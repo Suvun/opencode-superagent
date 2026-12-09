@@ -172,6 +172,17 @@ model turn. Prefer a permission rule whenever the condition is expressible as
 `action` + `resource` (whole-value wildcards such as `git push *`); reach for
 the wrapper only when the decision depends on the call's arguments.
 
+## Storage and queue behaviour
+
+Verified in this repo, not host API facts:
+
+- `ctx.storage` prefix scanning (`scan({ prefix })`) is enough to build a
+  durable work queue without SQLite; keys are `ticket/`, `effect/`, `state/`.
+- Retry backoff is our own logic (2s→60s, 5 attempts). Dead effects are kept
+  rather than deleted so `superagent_health` can show them.
+- Recovery only resumes tickets in state `open`. `attention` means a person owes
+  a decision, so waking it on startup would answer on their behalf.
+
 ## Not verified yet
 
 - End-to-end `delegate → worker runs → report → router wakes`. The configured

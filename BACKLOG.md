@@ -1,67 +1,70 @@
 # Backlog
 
-按"值不值得做"排序，不是按"好不好做"。每项写清验收判据。
+按「缺了会怎样」排序，不按「好不好做」。已完成的一并列出，标明验证到什么程度。
 
-## 必须先做完的（v0 收尾）
+## 已完成
 
-- [ ] **端到端跑通**：`delegate` → worker 真的干完 → `report` → Router 被叫醒并转述。
-      判据：一次真实会话里，Router 收到「已完成」并复述产出位置。当前被 provider 不通挡住。
-- [x] **验证 Router 权限真的生效**。用 `ctx.permission.assert` 离线断言：
-      `shell` / `edit` / `execute` 三项均返回 `Permission denied`，对照组 allow 正常放行。
-      注意这是权限层的验证，不是真让 Router 跑一次 `ls`。
-- [ ] **验证 parentID 分组**：worker 会话在 UI 里是否挂在 Router 下面。判据：截图或 session list 里能看到层级。
+- [x] **固定 id 的 Router 会话**。按目录哈希派生 `ses_superagent_router_<hash>`，有就复用。
+      已验证：建出、标题 `⚡ Super Router`、`session.get` 能按 id 取回。
+      未验证：`parentID` 是否在 UI 里把 worker 分组到 Router 下面。
+- [x] **Router 结构上不能动手**。`shell`/`edit`/`execute` 权限 deny。
+      已验证：`ctx.permission.assert` 三项均返回 `Permission denied`，对照组 allow 放行。
+- [x] **派单后立刻应答**。`delegate` 不等待，直接返回工单号。
+- [x] **汇报去重**。`status + 正文` 指纹，重试只投一次。纯函数测试覆盖。
+- [x] **汇报截断（Inline & Spill 最小版）**。超 `reportLimit` 截断，全文留工单。测试覆盖。
+- [x] **持久投递队列**。落盘 Effect + 2s 排空 + 2s→60s 退避 + 5 次放弃且不删。
+      纯逻辑（退避/到期/死亡）有测试；排空循环本身只能靠运行时验证。
+- [x] **用户中途插话**。`superagent_tell` 把消息投进正在跑的 worker，不打断当前步骤。
+- [x] **并发上限**。`maxWorkers` 满了拒绝派单并列出占用者。
+- [x] **重启恢复**。`open` 状态的工单投续跑说明；worker 会话没了标 failed；`attention` 不自动唤醒。
+- [x] **暂停/恢复**。`superagent_pause`，暂停时队列挂起不投也不丢。
+- [x] **健康视图**。`superagent_health`：并发占用、队列积压、失败投递、需要人拍板的工单。
+- [x] **core 单元测试**。43 个用例覆盖状态迁移、去重、退避、到期选择、截断。
 
-## 下一步：让它更像 super agent
+## 必须先做完的
 
-- [x] **Router 独立受限会话**。插件按目录哈希派生固定 id 创建，有就复用；
-      标题固定为 `⚡ Super Router`，在会话列表里常驻。
-      未做：用户从别的会话一键跳过去（opencode 没有跨会话导航 API，靠列表点击）。
-- [ ] **ack**：派单后 Router 立刻回一句，而不是让用户干等 worker 跑完。
-      判据：派单后 1 秒内看到「已派给 T-xxx」。
-- [ ] **worker 崩溃/静默检测**。现在 worker 卡住没人知道。
-      判据：worker 超过 N 分钟无输出，Router 收到一条提示。
+- [ ] **端到端跑通**。`delegate → worker 干完 → report → Router 醒` 至今没在真实模型上跑过，
+      因为配置的 provider（`192.168.1.200`）一直不可达。
+      判据：一次真实会话里 Router 收到「已完成」并复述产出位置。
+- [ ] **队列在真实运行中的表现**。退避、重入、暂停这些逻辑有测试，但排空循环本身没跑过。
+- [ ] **验证 `create({model})` 是否真给 worker 钉住模型**。`Session.Info` 不回传 model，只能看实际调用。
+
+## 让它更像 super agent
+
+- [ ] **worker 静默检测**。worker 卡住没人知道。
       手法：`session.active()` 插件拿不到，要订阅 `session.status`（idle/busy/retry）
       或 `session.hook("experimental.idle")`，自己在内存里维护 running 集合。
-- [x] **中断正在跑的 worker**。`stop_ticket` 已调 `session.interrupt`，
-      实测对空闲/不存在的会话返回 `{interrupted:false}` 而不抛错，现在如实转述结果。
-      未验证：对真正在跑的会话是否真的打断当前回合（要模型回合，provider 不通）。
-- [ ] **重试与重派**。`stop_ticket` 之后能不能原样重派，而不是重新描述一遍。
-- [ ] **给 core 加单元测试**。`tickets.ts` 是纯函数，用 tsc 编到临时目录再 node 跑即可，
-      目前只有一次性脚本验证过去重逻辑。
-- [ ] **汇报截断**。worker 汇报可能很长，Router 上下文会被灌满。需要 Spill：只给摘要 + ticket_detail 读全文。
+- [ ] **重派**。`stop_ticket` 之后要重新描述一遍任务；应该能从工单直接重开。
+- [ ] **面板**。README 里那些状态目前只能靠工具查。
+      opencode 的 GUI 插件（`./gui-experimental`）可以加面板，但只能验证到 typecheck。
+- [ ] **提示词在线可改**。现在改 Router 提示词要改代码。
+      `ctx.agent.transform` + `ctx.agent.reload()` 应该能做，未验证。
 
 ## 需要时再做
 
 - [ ] **工具调用拦截**。`ToolHooks` 拦不住调用（回调返回 void），只能
-      `editor.update` 包一层 `execute`。现在没有需要它的场景：
-      当前所有要挡的东西（Router 的 shell/edit、递归派单）都由权限规则或工具内部守卫覆盖了。
-      **判断标准**：当拦截条件要读调用参数（命令里有 `sleep`、超时 > 30s、同一 worker 调用超过 N 次）
-      而不是能写成 `action + resource` 字符串匹配时，才需要它。
-      注意：验证它必须真跑一次工具调用，所以得等 provider 通。
+      `editor.update` 包一层 `execute`。现在没有需要它的场景。
+      **判断标准**：拦截条件要读调用参数（命令里有 `sleep`、超时 > 30s）而不是能写成
+      `action + resource` 字符串匹配时，才需要它。验证它必须真跑一次工具调用。
 
 ## 信道（做完主干再接）
 
 - [ ] **IM 入口**。Telegram 长轮询优先（不需要公网/备案/企业审批）。
-      判据：在 Telegram 里发一句，Router 派单，结果回到同一个对话。
 - [ ] **`reply_to_channel` 工具**。Router 的输出要能写到指定信道，而不是只发在自己会话里。
-      这是接 IM 的前置。
-- [ ] **GitHub 事件源**。轮询 PR/Issue 评论与 CI，包装成 Trigger。
-      注意：接了就必然要处理"本地缓存和 GitHub 真实状态不一致"，这是最容易埋 bug 的地方。
-- [ ] **手机端**。零开发：`opencode pair --remote`，Router 会话直接出现在手机客户端里。
+- [ ] **GitHub 事件源**。轮询 PR/Issue 评论与 CI。接了就必然要处理「本地缓存和 GitHub 真实状态不一致」。
+- [ ] **手机端**。零开发：`opencode pair --remote`。
 
 ## 主动能力（文章第 3 节，最贵也最容易烦人）
 
 - [ ] **两级过滤**：程序层白名单 fast path → 模型层 slow path。
 - [ ] **订阅与直通**：thread → session 映射，已归属的后续事件不经过 Router。
-- [ ] **投机执行**：后台先试，有价值才交付。
+- [ ] **Eval / Decision 层**：算不算活、谁有权派。现在的 Ticket 是单层，没有这一层。
+- [ ] **投机执行**。
 
 ## 多平台（明确不做，但记下结论）
 
-- [ ] **不要在 v1 之前碰**。原因见 docs/api-notes.md 与对话记录：
-      三家 API 都在快速变动（opencode V1→V2 破坏性变更、Claude Code mods 要 v2.1.287+、
-      Codex MultiAgentV2 还在换代），维护成本是 3 倍，而收益是"每个平台一个较差版本"。
-      如果真要做，形态应该是**独立控制平面**（Router 是进程，不是某个 harness 里的会话），
-      而不是一个插件。
+- [ ] **不要在现阶段碰**。三家 API 都在快速变动，维护成本是 3 倍，收益是「每个平台一个较差版本」。
+      要做应该是**独立控制平面**（Router 是进程，不是某个 harness 里的会话），不是一个插件。
 
 ## 明确不做
 

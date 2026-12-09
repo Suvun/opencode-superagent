@@ -2,7 +2,7 @@
  * Pure ticket transitions: no I/O, no host API. Every function takes what it
  * needs and returns new values, so the rules are testable without OpenCode.
  */
-import { isTerminal, type ReportStatus, type Ticket, type TicketState } from "./types.js"
+import { isTerminal, MAX_INPUTS, type InputRecord, type ReportStatus, type Ticket, type TicketState } from "./types.js"
 
 const ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 
@@ -84,12 +84,30 @@ export function withDelivery(ticket: Ticket, key: string): Ticket {
   return { ...ticket, lastDelivery: key }
 }
 
+/** Record a message pushed into the worker; keeps only the newest inputs. */
+export function withInput(
+  ticket: Ticket,
+  input: { at: number; text: string; from: "router" | "person"; urgent: boolean },
+): Ticket {
+  const next: InputRecord[] = [...(ticket.inputs ?? []), input]
+  return {
+    ...ticket,
+    updatedAt: input.at,
+    inputs: next.slice(-MAX_INPUTS),
+  }
+}
+
+/** A ticket whose worker session disappeared can no longer be worked on. */
+export function markFailed(ticket: Ticket, now: number, message: string): Ticket {
+  return applyReport(ticket, { status: "failed", message, at: now })
+}
+
 export function stopTicket(ticket: Ticket, now: number): Ticket {
   if (isTerminal(ticket.state)) return ticket
   return { ...ticket, state: "stopped", updatedAt: now }
 }
 
-/** True when the message must interrupt the Router instead of waiting. */
+/** True when the message must wake the Router instead of waiting. */
 export function isUrgent(status: ReportStatus): boolean {
   return status === "question" || status === "failed" || status === "done"
 }
@@ -104,4 +122,13 @@ export function formatReport(ticket: Ticket, message: string, status: ReportStat
           ? "失败了"
           : "进展"
   return [`[${ticket.id}｜${ticket.title}] ${label}`, message].join("\n")
+}
+
+export function resumeNote(ticket: Ticket): string {
+  return [
+    `[${ticket.id}｜${ticket.title}] 进程重启过，你现在是恢复后的同一个会话。`,
+    `原任务：${ticket.request}`,
+    "如果之前的工作已完成，用 report 汇报（status=done）；没完成就继续做；",
+    "已经无法继续，用 report 报 failed 并说明卡在哪。不要重复已完成的部分。",
+  ].join("\n")
 }

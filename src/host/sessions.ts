@@ -34,11 +34,12 @@ export async function spawnWorker(ctx: Ctx, spec: WorkerSpec): Promise<string> {
 }
 
 /** Deliver a message and start the session's turn if it is idle. */
-export async function wake(ctx: Ctx, sessionID: string, text: string): Promise<void> {
+export async function wake(ctx: Ctx, sessionID: string, text: string, urgent = false): Promise<void> {
   await ctx.session.prompt({
     sessionID: sessionID as never,
     text,
-    delivery: "queue",
+    // urgent 就地插入，否则排队等会话空闲。
+    delivery: urgent ? "steer" : "queue",
   })
 }
 

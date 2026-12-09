@@ -1,7 +1,7 @@
 /**
  * opencode-superagent — a Router/Worker skeleton.
  *
- * Shape: the user talks to the Router agent; every unit of work becomes a
+ * Shape: the user talks to the Router session; every unit of work becomes a
  * ticket running in its own child session; workers report back and the Router
  * decides what to do next.
  *
@@ -10,6 +10,8 @@
  */
 import { Plugin } from "@opencode/plugin"
 
+import { isDead, newEffect, stats } from "./core/effects.js"
+import { spill } from "./core/spill.js"
 import {
   applyReport,
   formatReport,
@@ -20,15 +22,53 @@ import {
   reportKey,
   stopTicket,
   withDelivery,
+  withInput,
 } from "./core/tickets.js"
 import { isTerminal, needsPerson, type ReportStatus, type Ticket } from "./core/types.js"
 import { parseModelRef, type ModelRef } from "./host/models.js"
+import { enqueue, startQueue } from "./host/queue.js"
+import { recoverTickets } from "./host/recover.js"
 import { ensureRouter, ROUTER_TITLE } from "./host/router.js"
 import { notifyQuietly, spawnWorker, wake, type Ctx } from "./host/sessions.js"
-import { findByWorkerSession, getTicket, listTickets, saveTicket } from "./host/store.js"
+import {
+  findByWorkerSession,
+  getTicket,
+  isPaused,
+  listEffects,
+  listTickets,
+  openTickets,
+  saveTicket,
+  setPaused,
+} from "./host/store.js"
 import { ROUTER_AGENT_ID, ROUTER_SYSTEM, workerAssignment } from "./prompts.js"
 
 const DEFAULT_WORKER_AGENT = "build"
+const DEFAULT_MAX_WORKERS = 4
+const DEFAULT_REPORT_LIMIT = 1_200
+
+interface Config {
+  /** 便宜模型：Router 只做分派和转述 */
+  readonly routerModel?: ModelRef
+  /** 干活用的模型，省略则用宿主默认 */
+  readonly workerModel?: ModelRef
+  /** 同时能跑的 worker 上限 */
+  readonly maxWorkers: number
+  /** 汇报投递给 Router 时的正文上限，超出部分截断 */
+  readonly reportLimit: number
+}
+
+function positiveInt(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback
+}
+
+function readConfig(ctx: Ctx): Config {
+  return {
+    routerModel: parseModelRef(ctx.options.routerModel),
+    workerModel: parseModelRef(ctx.options.workerModel),
+    maxWorkers: positiveInt(ctx.options.maxWorkers, DEFAULT_MAX_WORKERS),
+    reportLimit: positiveInt(ctx.options.reportLimit, DEFAULT_REPORT_LIMIT),
+  }
+}
 
 const json = (value: unknown): { content: string } => ({
   content: typeof value === "string" ? value : JSON.stringify(value, null, 2),
@@ -43,21 +83,8 @@ function renderTicket(ticket: Ticket): string {
   if (ticket.report) {
     lines.push(`  最近汇报(${ticket.report.status}): ${ticket.report.message.split("\n")[0]?.slice(0, 200) ?? ""}`)
   }
+  if (ticket.inputs?.length) lines.push(`  已投递输入: ${ticket.inputs.length} 条`)
   return lines.join("\n")
-}
-
-interface Config {
-  /** 便宜模型：Router 只做分派和转述 */
-  readonly routerModel?: ModelRef
-  /** 干活用的模型，省略则用宿主默认 */
-  readonly workerModel?: ModelRef
-}
-
-function readConfig(ctx: Ctx): Config {
-  return {
-    routerModel: parseModelRef(ctx.options.routerModel),
-    workerModel: parseModelRef(ctx.options.workerModel),
-  }
 }
 
 async function registerRouterAgent(ctx: Ctx): Promise<void> {
@@ -67,6 +94,7 @@ async function registerRouterAgent(ctx: Ctx): Promise<void> {
       agent.mode = "primary"
       agent.system = ROUTER_SYSTEM
       // 结构上禁止 Router 动手，而不是靠提示词劝它别动手。
+      // 与 DSH 的工具白名单等效：opencode 的 agent 没有工具列表字段，权限是唯一手段。
       agent.permissions = [
         { action: "shell", resource: "*", effect: "deny" },
         { action: "edit", resource: "*", effect: "deny" },
@@ -80,14 +108,14 @@ async function registerTools(ctx: Ctx, config: Config): Promise<void> {
   await ctx.tool.transform((editor) => {
     editor.namespace({
       name: "superagent",
-      description: "Router/Worker 调度：派单、查进度、汇报",
+      description: "Router/Worker 调度：派单、查进度、插话、汇报",
     })
 
     editor.add({
       name: "delegate",
-      options: { namespace: "superagent" },
       description:
         "把一个可以独立推进的任务派给一个新的 worker 会话。立刻返回，不等待完成。每个任务只派一次。",
+      options: { namespace: "superagent" },
       input: {
         type: "object",
         properties: {
@@ -105,8 +133,6 @@ async function registerTools(ctx: Ctx, config: Config): Promise<void> {
         const args = input as { request?: unknown; title?: unknown; agent?: unknown }
         const request = typeof args.request === "string" ? args.request.trim() : ""
         if (!request) return json("缺少 request。")
-        const title =
-          typeof args.title === "string" && args.title.trim() ? args.title.trim() : request.split("\n")[0]!.slice(0, 24)
 
         const parentSessionID = context.sessionID as string
 
@@ -115,6 +141,22 @@ async function registerTools(ctx: Ctx, config: Config): Promise<void> {
         if (parentTicket) {
           return json(`你是 worker（${parentTicket.id}），不能再派单。把要做的事写进 report 交给 Router。`)
         }
+
+        if (await isPaused(ctx.storage)) {
+          return json("调度已暂停，先 superagent_pause({paused:false}) 恢复。")
+        }
+
+        const running = (await openTickets(ctx.storage)).filter((t) => t.state === "open")
+        if (running.length >= config.maxWorkers) {
+          const names = running.map((t) => `${t.id}「${t.title}」`).join("、")
+          return json(
+            `已达并发上限 ${config.maxWorkers}，占用的任务：${names}。` +
+              `等它们结束，或先 stop_ticket 停掉不重要的。`,
+          )
+        }
+
+        const title =
+          typeof args.title === "string" && args.title.trim() ? args.title.trim() : request.split("\n")[0]!.slice(0, 24)
 
         const now = Date.now()
         const ticketID = newTicketID(now)
@@ -149,8 +191,8 @@ async function registerTools(ctx: Ctx, config: Config): Promise<void> {
 
     editor.add({
       name: "tickets",
-      options: { namespace: "superagent" },
       description: "列出所有任务及其状态。",
+      options: { namespace: "superagent" },
       input: {
         type: "object",
         properties: {
@@ -169,8 +211,8 @@ async function registerTools(ctx: Ctx, config: Config): Promise<void> {
 
     editor.add({
       name: "ticket_detail",
+      description: "查看某个任务的完整信息，包括最近一次汇报全文和所有投递过的输入。",
       options: { namespace: "superagent" },
-      description: "查看某个任务的完整信息，包括最近一次汇报全文。",
       input: {
         type: "object",
         properties: { ticket_id: { type: "string" } },
@@ -181,14 +223,14 @@ async function registerTools(ctx: Ctx, config: Config): Promise<void> {
         const id = String((input as { ticket_id?: unknown }).ticket_id ?? "")
         const ticket = await getTicket(ctx.storage, id)
         if (!ticket) return json(`没有 ${id}。`)
-        return json({ ...ticket, state: ticket.state, needs_person: needsPerson(ticket.state) })
+        return json({ ...ticket, needs_person: needsPerson(ticket.state) })
       },
     })
 
     editor.add({
       name: "stop_ticket",
-      options: { namespace: "superagent" },
       description: "终止一个任务。worker 会话会被中断。",
+      options: { namespace: "superagent" },
       input: {
         type: "object",
         properties: { ticket_id: { type: "string" }, reason: { type: "string" } },
@@ -202,8 +244,7 @@ async function registerTools(ctx: Ctx, config: Config): Promise<void> {
         if (!ticket) return json(`没有 ${id}。`)
         if (isTerminal(ticket.state)) return json(`${id} 已经结束（${ticket.state}）。`)
 
-        // interrupt 对空闲或不存在的会话都返回 false 而不报错，所以结果要如实转述，
-        // 不能一律说「已终止」。
+        // interrupt 对空闲或不存在的会话都返回 false 而不报错，所以结果要如实转述。
         let interrupted = false
         try {
           const result = await ctx.session.interrupt({ sessionID: ticket.workerSessionID as never })
@@ -223,10 +264,90 @@ async function registerTools(ctx: Ctx, config: Config): Promise<void> {
     })
 
     editor.add({
-      name: "report",
-      options: { namespace: "superagent" },
+      name: "tell",
       description:
-        "worker 向 Router 汇报。status 取 progress / question / done / failed。question 和 failed 会立刻叫醒 Router。",
+        "往一个正在推进的任务里补一句话，比如新的约束、用户中途的补充、或者回答 worker 的提问。不会打断它当前这一步。",
+      options: { namespace: "superagent" },
+      input: {
+        type: "object",
+        properties: {
+          ticket_id: { type: "string" },
+          message: { type: "string", description: "要交给 worker 的原话。worker 看不到对话，要写完整。" },
+        },
+        required: ["ticket_id", "message"],
+        additionalProperties: false,
+      },
+      execute: async (input) => {
+        const args = input as { ticket_id?: unknown; message?: unknown }
+        const id = String(args.ticket_id ?? "")
+        const message = typeof args.message === "string" ? args.message.trim() : ""
+        if (!message) return json("message 不能为空。")
+
+        const ticket = await getTicket(ctx.storage, id)
+        if (!ticket) return json(`没有 ${id}。`)
+        if (isTerminal(ticket.state)) return json(`${id} 已经结束（${ticket.state}），要接着做就重新派单。`)
+
+        const now = Date.now()
+        await saveTicket(ctx.storage, withInput(ticket, { at: now, text: message, from: "router", urgent: false }))
+        await enqueue(
+          ctx.storage,
+          newEffect({
+            id: `tell-${id}-${now}`,
+            kind: "wake",
+            sessionID: ticket.workerSessionID,
+            text: `[${id}｜${ticket.title}] Router 补充：\n${message}`,
+            now,
+            ticketID: id,
+          }),
+        )
+        return json(`已投递给 ${id} 的 worker。`)
+      },
+    })
+
+    editor.add({
+      name: "pause",
+      description: "暂停或恢复所有派单与投递。暂停中新任务不会开始，已有投递也会挂起。",
+      options: { namespace: "superagent" },
+      input: {
+        type: "object",
+        properties: { paused: { type: "boolean" } },
+        required: ["paused"],
+        additionalProperties: false,
+      },
+      execute: async (input) => {
+        const paused = (input as { paused?: unknown }).paused === true
+        await setPaused(ctx.storage, paused)
+        return json(paused ? "已暂停：不再派单，投递也会挂起。" : "已恢复。")
+      },
+    })
+
+    editor.add({
+      name: "health",
+      description: "看一眼调度状态：并发占用、未结束的工单、投递队列积压与失败、是否暂停。",
+      options: { namespace: "superagent" },
+      input: { type: "object", properties: {}, additionalProperties: false },
+      execute: async () => {
+        const tickets = await listTickets(ctx.storage)
+        const open = tickets.filter((t) => !isTerminal(t.state))
+        const effects = await listEffects(ctx.storage)
+        const dead = effects.filter(isDead)
+        return json({
+          paused: await isPaused(ctx.storage),
+          max_workers: config.maxWorkers,
+          running: open.filter((t) => t.state === "open").length,
+          open_tickets: open.length,
+          needs_person: open.filter((t) => needsPerson(t.state)).map((t) => `${t.id}「${t.title}」`),
+          queue: stats(effects),
+          dead_effects: dead.map((e) => ({ id: e.id, attempts: e.attempts, lastError: e.lastError })),
+        })
+      },
+    })
+
+    editor.add({
+      name: "report",
+      description:
+        "worker 向 Router 汇报。status 取 progress / question / done / failed。question、done、failed 会立刻叫醒 Router。",
+      options: { namespace: "superagent" },
       input: {
         type: "object",
         properties: {
@@ -261,14 +382,23 @@ async function registerTools(ctx: Ctx, config: Config): Promise<void> {
           return json(`已记录（${status}），内容与上次相同，未重复投递。`)
         }
 
-        const text = formatReport(next, message, status)
-        if (isUrgent(status)) {
-          await wake(ctx, ticket.parentSessionID, text)
-        } else {
-          await notifyQuietly(ctx, ticket.parentSessionID, text)
-        }
+        // Inline & Spill：Router 只拿摘要，全文留在工单里。
+        const short = spill(message, config.reportLimit, `用 superagent_ticket_detail({ticket_id:"${next.id}"}) 看全文`)
+        const text = formatReport(next, short.text, status)
 
-        return json(`已汇报给 Router（${status}）。`)
+        await enqueue(
+          ctx.storage,
+          newEffect({
+            id: `report-${next.id}-${now}`,
+            kind: isUrgent(status) ? "wake" : "notice",
+            sessionID: ticket.parentSessionID,
+            text,
+            now,
+            ticketID: next.id,
+          }),
+        )
+
+        return json(`已汇报给 Router（${status}）${short.spilled ? "，正文已截断" : ""}。`)
       },
     })
   })
@@ -289,8 +419,20 @@ export default Plugin.define({
       console.error(`[superagent] 无法创建 ${ROUTER_TITLE} 会话：`, error)
     }
 
+    // 先起队列，恢复时投递的 resume 消息才有地方落地。
+    const stopQueue = startQueue(ctx)
+
+    try {
+      const recovered = await recoverTickets(ctx, (effect) => enqueue(ctx.storage, effect))
+      if (recovered.resumed > 0 || recovered.failed > 0) {
+        console.log(`[superagent] 恢复：${recovered.resumed} 个续跑，${recovered.failed} 个标记失败`)
+      }
+    } catch (error) {
+      console.error("[superagent] 恢复中断的工单时出错：", error)
+    }
+
     return async () => {
-      // Registrations are disposed by the host on unload; nothing to release.
+      stopQueue()
     }
   },
 })
