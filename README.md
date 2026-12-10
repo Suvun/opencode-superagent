@@ -68,6 +68,24 @@ Router 会话的 id 由工作区目录哈希派生（`ses_superagent_router_<has
 | `superagent_retry_dead` | Router | 重发 5 次后放弃的投递 |
 | `superagent_report` | worker | 汇报，四种状态 |
 
+## 侧栏面板（需要按「包」安装）
+
+会话侧栏里有一个常驻的 **Superagent** 标签（钉在最前，关不掉），点开就是工单总览：
+状态、队列、工单列表（点进去看完整汇报）、插话记录、死信。
+
+**它只在插件以 package 源安装时才出现。** 这是宿主的行为，不是我们的选择：实测同一份代码，
+`plugins: ["./"]`（目录加载）下宿主报 `features: {server: true}`、没有 `gui`；
+打成 tarball 按 `file:` 安装后变成 `{server: true, gui: true}`，面板才会加载。
+原因是桌面端主进程只读**已安装包**的 `./gui-experimental` 导出。
+
+```sh
+pnpm run install:gui   # 构建面板产物 → pnpm pack → 把 opencode.json 指向 tarball
+# 然后重启 OpenCode 应用（不是只重启对话）
+```
+
+代价：之后改 `src/` 不会自动生效，要重跑 `install:gui`。
+面板的数据仍走下面的本地 HTTP 接口——GUI 运行在桌面窗口里，拿不到服务端插件的存储。
+
 ## 事件入口与面板
 
 插件在本地起一个小服务（`node:http`，无第三方依赖），同时充当外部事件入口和只读面板。
@@ -97,6 +115,7 @@ curl -s localhost:7419/api/dead
 ```
 
 三个页面共用同一份内联 HTML，由前端按路径选视图，没有外部资源、没有构建步骤。
+（装了侧栏面板之后这三页就是备用视图；数据接口和面板完全一样。）
 详情页加载工单**完整汇报**（`reportLimit` 截断只影响投给 Router 的那一份，全文一直留在工单里）、
 投给 worker 的插话记录、以及属于这个工单的队列消息（死信会标出来并给失败原因）。
 

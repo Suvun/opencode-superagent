@@ -69,6 +69,11 @@
       `recover` 成功投了续跑消息，它做了两步工具调用就 idle 了，没有调 `report`。
       工单一直 `open`，health 也只说「在跑」。要修得先能监听「worker 会话变 idle」，
       也就是文章第 6 节的 Watchdog；在那之前只能靠人看 `ticket_detail`。
+- [ ] **面板只在 package 源下加载**。目录加载（`plugins: ["./"]`）时宿主不读 `./gui-experimental`，
+      面板不出现；装成 tarball 才行，代价是改代码要重新打包。已写进 README。
+      真要顺手的话，可以做一个 `pnpm run dev` 同时盯着 src 变化自动重打包。
+- [ ] **网页版三页现在算备用视图**。如果侧栏面板确认可用，可以删掉 `PANEL_HTML` 与那三条页面路由，
+      只留 JSON 接口（少 400 行内联 HTML/JS）。
 - [ ] **面板里还有 innerHTML 拼接**。新增的详情/死信视图用 `createElement` + `textContent`，
       但首页的统计卡片仍是字符串拼接（每处都过 `esc()`，复核确认没有注入点）。
       统一成 DOM 构建更干净，但没浏览器可验且现状是对的，先记着。
@@ -105,6 +110,10 @@
       现在非 JSON 一律 415，`Host` 必须是回环名/绑定地址（挡 DNS rebinding）否则 403。
       正文上限 4096、其余字段 200/60，不再让外部输入决定提示词长度。
       还验证了整条链：一条 accepted 事件让 Router 自己判断并派了单（工单出现在面板上）。
+- [x] **侧栏面板**（2026-12-09）。会话侧栏里常驻的 Superagent 标签，Solid 组件，
+      `vite` + `@opencode/plugin/gui/vite` 打成 `dist/gui-experimental.cjs`。
+      已验证：宿主 `features: {server: true, gui: true}`、`/api/plugin/gui` 能读到并成功求值。
+      **未验证：面板在真实界面里的样子**（看不到渲染结果，只能由人在应用里确认）。
 - [x] **工单详情页与死信页**（2026-12-09）。`GET /ticket/<id>` 显示汇报全文、插话记录、队列消息；
       `GET /dead` 列出放弃投递的消息与失败原因，可链回工单。配套 `GET /api/ticket/<id>`、`GET /api/dead`。
       已验证：真实工单（`done` 那个）的完整汇报读出来了、不存在的工单 404、空死信返回 `[]`；
