@@ -1,51 +1,53 @@
 # opencode-superagent
 
-**OpenCode 上的 super-agent。** 你只和一个 Router 说话：它不亲自动手，只把你的原话派成工单，
-每张工单交给一个独立的 worker 会话去做，做完由 worker 汇报、Router 转述给你。
+**English** | [简体中文](README.zh-CN.md)
 
-按 DeepSeek Harness 团队《Super-agent 设计探索》的核心做的，只取最要紧的三条：
+**A super-agent on OpenCode.** You talk to one Router only. It does no work itself. It turns your exact words into a ticket,
+hands each ticket to a separate worker session, and when the worker reports back, the Router relays the result to you.
 
-1. **Router 只派单，不干活。** worker 的上下文互相隔离，只向 Router 汇报，Router 的上下文不会被干活的细节撑爆。
-   这一条不只靠提示词：Router / Watchdog 调动手的工具（shell、edit、subagent……）会在工具层直接被拒绝。
-2. **异步、可插话。** 派单立刻返回，不等 worker 做完；做的过程中随时可以补话（`tell`）或叫停（`stop_ticket`）。
-3. **状态在会话之外。** 工单和待投递的消息都落盘，投递失败按退避重试；插件或后台重启后，没做完的工单会自动续上。
+Built on the core of *Super-agent Design Exploration* by the DeepSeek Harness team, taking only the three points that matter most:
 
-围绕这三条补上的：Watchdog 盯住卡住、停住、投不出去的工单；提供商连不上时自动给 worker / Router / Watchdog 换模型；
-本地 HTTP 事件入口和只读面板。论文里的其余部分（IM 入口、主动推送、存算分离、跨设备）没做，记在 [BACKLOG.md](./BACKLOG.md)。
+1. **The Router only dispatches; it does not do the work.** Worker contexts are isolated from each other and report only to the Router, so the Router's context is not flooded with the details of the work.
+   This does not rely on the prompt alone: when the Router / Watchdog calls a tool that does work (shell, edit, subagent ...), the call is rejected at the tool layer.
+2. **Asynchronous, and you can cut in.** A dispatch returns at once, without waiting for the worker to finish. While the work runs you can add to it (`tell`) or stop it (`stop_ticket`) at any time.
+3. **State lives outside the session.** Tickets and messages waiting for delivery are written to disk. Failed deliveries are retried with backoff. After the plugin or the backend restarts, unfinished tickets resume on their own.
 
-## 安装
+Added around these three: a Watchdog that keeps an eye on tickets that are stuck, stopped, or cannot be delivered; automatic model switching for workers / Router / Watchdog when a provider cannot be reached;
+a local HTTP event intake and a read-only panel. The rest of the paper (IM intake, proactive push, separation of storage and compute, cross-device) is not done; it is recorded in [BACKLOG.md](./BACKLOG.md).
 
-还没发到 npm。建议**按项目装**：写在要用它的项目自己的 `opencode.json` 里。
-它会在每个装了它的目录里建一个 Router 会话、起一个本地端口，装进全局配置等于每个项目都有一份；
-也因此 `opencode plugin list` 只在这些项目里列出它。两种装法：
+## Installation
+
+Not yet published to npm. **Install it per project**: put it in the `opencode.json` of the project that uses it.
+It creates a Router session and opens a local port in every directory where it is installed, so putting it in the global config means every project gets one;
+that is also why `opencode plugin list` only lists it in those projects. Two ways to install:
 
 ```jsonc
-// 项目的 opencode.json：从 git 装（推荐）
+// The project's opencode.json: install from git (recommended)
 { "plugins": ["github:starCarlos/opencode-superagent#main"] }
 
-// 本地开发：指向仓库根目录
+// Local development: point at the repository root
 { "plugins": ["./"] }
 ```
 
-`opencode plugin add github:starCarlos/opencode-superagent` 也能装，但它写进的是全局配置。
+`opencode plugin add github:starCarlos/opencode-superagent` also works, but it writes to the global config.
 
-## 怎么用
+## Usage
 
-1. 有一个标题为 **⚡ Super Router** 的会话（第一次启动时 id 由目录哈希派生），点进去说话。
-   找不到它、或者想换一个：在这个项目的任意会话里敲 `/super-router new` 新建，
-   或者自己开一个会话敲 `/super-router here` 把它设为 Router。详见下面「Router 可以新建和更换」。
-   它只属于装了这个插件的项目：在 OpenCode 里要打开这个项目的目录才看得到，别的项目里没有。
-   宿主按项目 id 列会话，而项目 id 取自仓库的**根提交**。Router 的 id 固定、建好就一直复用，
-   所以它建出来之后根提交被改写过（rebase、后补 `git init`）的话，会一直挂在旧项目下——
-   会话还在、消息照收，但侧栏和 `opencode session list` 里都没有它。插件现在每次启动会检查并把它
-   归回当前项目（`session.move`，**未在真实宿主验证**）；挪不动时日志里会给出它的 id，
-   可以直接打开：`opencode run -s <id> --agent super-router`
-2. 它把你的原话 `delegate` 出去，worker 在自己的会话里干活（顶层会话，不挂在 Router 下面，原因见后文）
-3. worker 用 `report` 汇报，Router 转述给你
+1. There is a session titled **⚡ Super Router** (on first start its id is derived from a hash of the directory). Open it and talk.
+   If you cannot find it, or want a different one: in any session of this project, type `/super-router new` to create a new one,
+   or open a session yourself and type `/super-router here` to make it the Router. See "Routers can be created and replaced" below.
+   It belongs only to projects that have this plugin installed: in OpenCode you must open this project's directory to see it; other projects do not have it.
+   The host lists sessions by project id, and the project id comes from the repository's **root commit**. The Router's id is fixed and reused once created,
+   so if the root commit is rewritten after the Router is created (rebase, a later `git init`), the Router stays attached to the old project —
+   the session still exists and still receives messages, but it does not appear in the sidebar or in `opencode session list`. On every start the plugin now checks for this and moves it
+   back to the current project (`session.move`, **not verified on a real host**). When it cannot move it, the log gives its id,
+   and you can open it directly: `opencode run -s <id> --agent super-router`
+2. It `delegate`s your exact words, and a worker does the work in its own session (a top-level session, not under the Router; the reason is given later)
+3. The worker reports with `report`, and the Router relays it to you
 
-Router 会话的 id 由工作区目录哈希派生（`ses_superagent_router_<hash>`），有就复用、没有就建。
+The Router session's id is derived from a hash of the workspace directory (`ses_superagent_router_<hash>`). If it exists it is reused; if not, it is created.
 
-## 配置
+## Configuration
 
 ```jsonc
 {
@@ -68,71 +70,71 @@ Router 会话的 id 由工作区目录哈希派生（`ses_superagent_router_<has
 }
 ```
 
-| 选项 | 默认 | 说明 |
+| Option | Default | Description |
 |---|---|---|
-| `routerModel` | 宿主默认 | Router 用便宜模型。它只做分派和转述，不值得用最强的。可以写成数组，见「模型失败自动切换」 |
-| `workerModel` | 宿主默认 | worker 用强模型，这一层决定产出质量。可以写成数组 |
-| `fallbackModels` | 无 | 三种角色共用的备用模型，接在各自列表后面。只配它也行：平时用宿主默认，默认模型连不上才换 |
-| `failoverAttempts` | 2 | 同一模型连续失败几次后换下一个；限流（429）第一次就换 |
-| `failoverCooldownMinutes` | 10 | 失败的提供商冷却多久，期间新会话和切换都跳过它 |
-| `maxWorkers` | 4 | 同时最多几个任务在跑；满了 `delegate` 会拒绝并列出占用者 |
-| `reportLimit` | 1200 | 汇报投给 Router 时的正文上限，超出截断，全文留在工单里 |
-| `port` | 7419 | 本地 HTTP 服务端口（事件入口 + 面板）；`0` 表示不起 |
-| `host` | `127.0.0.1` | 监听地址。**默认只听本机**，改成 `0.0.0.0` 前先想清楚 |
-| `allowedSenders` | 不限制 | 事件入口放行哪些发件人，写法 `"来源:发件人"` 或 `"来源:*"`。空数组 = 谁都不放行；类型写错按空名单处理。见「事件入口」 |
-| `watchdogModel` | 宿主默认 | Watchdog 会话用的模型。它只读轨迹、催一句，便宜模型够用。可以写成数组 |
-| `watchdogIntervalMinutes` | 5 | 每隔几分钟收集一次信号；`0` 表示不起 Watchdog（不建会话、不叫醒模型），状态监听照常工作。见「Watchdog」 |
-| `stalledMinutes` | 20 | worker 一直在跑、这么久没汇报也没收到新输入，算「卡住了」 |
+| `routerModel` | Host default | Use a cheap model for the Router. It only dispatches and relays; the strongest model is not worth it. Can be an array; see "Model failover" |
+| `workerModel` | Host default | Use a strong model for workers. This layer decides the quality of the output. Can be an array |
+| `fallbackModels` | None | Backup models shared by all three roles, appended after each role's own list. Setting only this also works: normally the host default is used, and it switches only when the default model cannot be reached |
+| `failoverAttempts` | 2 | How many consecutive failures on the same model before switching to the next one; rate limiting (429) switches on the first failure |
+| `failoverCooldownMinutes` | 10 | How long a failed provider cools down; during the cooldown, new sessions and switches skip it |
+| `maxWorkers` | 4 | Maximum number of tasks running at once; when full, `delegate` refuses and lists who holds the slots |
+| `reportLimit` | 1200 | Body limit when a report is delivered to the Router. Longer reports are truncated; the full text stays in the ticket |
+| `port` | 7419 | Port of the local HTTP service (event intake + panel); `0` means do not start it |
+| `host` | `127.0.0.1` | Listen address. **By default it listens on this machine only.** Think carefully before changing it to `0.0.0.0` |
+| `allowedSenders` | No restriction | Which senders the event intake lets through, written as `"source:sender"` or `"source:*"`. Empty array = nobody is let through; a value of the wrong type is treated as an empty list. See "Event intake" |
+| `watchdogModel` | Host default | Model for the Watchdog session. It only reads traces and sends a nudge; a cheap model is enough. Can be an array |
+| `watchdogIntervalMinutes` | 5 | How many minutes between signal collections; `0` means no Watchdog (no session is created, no model is woken). The status listener still works. See "Watchdog" |
+| `stalledMinutes` | 20 | A worker that keeps running this long with no report and no new input counts as "stuck" |
 
-旧版本的 `isolation`、`speculation`、`speculationRules`、`maxSpeculative`、`speculativeMinutes` 已经移除（见 BACKLOG「已移除（项目收窄）」）。
-配置里还写着不会报错，启动时日志里提醒一句，然后忽略。
+The old `isolation`, `speculation`, `speculationRules`, `maxSpeculative` and `speculativeMinutes` options have been removed (see "已移除（项目收窄）" (Removed: project narrowed) in BACKLOG).
+If your config still has them, nothing breaks: the log gives a warning at startup, and they are ignored.
 
-## 工具
+## Tools
 
-| 工具 | 谁用 | 做什么 |
+| Tool | Used by | What it does |
 |---|---|---|
-| `superagent_delegate` | Router | 派单，立刻返回，不等待。`request` 放用户原话，外部事件传 `trigger_id`，可选 `note` |
-| `superagent_tickets` | 都能用 | 列出工单 |
-| `superagent_ticket_detail` | 都能用 | 单个工单全文，含汇报原文和投递过的输入 |
-| `superagent_stop_ticket` | Router | 终止工单并中断 worker，如实说明有没有真打断 |
-| `superagent_tell` | Router | 往任务里补话，不打断当前这一步；`done`/`failed` 的工单会重新打开续跑 |
-| `superagent_pause` | Router | 全局暂停/恢复派单与投递 |
-| `superagent_health` | 都能用 | 并发占用、队列积压、失败投递、是否需要人 |
-| `superagent_retry_dead` | Router | 重发 5 次后放弃的投递 |
-| `superagent_report` | worker | 汇报：`progress` / `question` / `done` / `failed` |
-| `superagent_router` | 除 worker 外 | 查看、新建或更换 Router 会话（`status` / `new` / `adopt`）；Watchdog 只能 `status` |
-| `superagent_worker_trace` | 除 worker 外 | 一张工单的 worker 最近几条消息的摘要（默认 8 条、最多 20，每条正文前 300 字），加上它现在是 idle/busy/retry、持续多久 |
-| `superagent_escalate` | 只有 Watchdog | 把一张没结束的工单拉到 `attention` 并叫醒现在的 Router，附上原因 |
+| `superagent_delegate` | Router | Dispatch. Returns at once, does not wait. `request` holds the user's exact words; external events pass `trigger_id`; optional `note` |
+| `superagent_tickets` | Anyone | List tickets |
+| `superagent_ticket_detail` | Anyone | Full text of one ticket, including the original report text and the inputs that were delivered |
+| `superagent_stop_ticket` | Router | End a ticket and interrupt the worker, saying truthfully whether it was actually interrupted |
+| `superagent_tell` | Router | Add to a task without interrupting the current step; a `done`/`failed` ticket is reopened and continues |
+| `superagent_pause` | Router | Globally pause/resume dispatch and delivery |
+| `superagent_health` | Anyone | Concurrency in use, queue backlog, failed deliveries, whether a person is needed |
+| `superagent_retry_dead` | Router | Resend deliveries that were given up after 5 attempts |
+| `superagent_report` | worker | Report: `progress` / `question` / `done` / `failed` |
+| `superagent_router` | All but workers | View, create or replace the Router session (`status` / `new` / `adopt`); the Watchdog can only use `status` |
+| `superagent_worker_trace` | All but workers | Summary of a ticket's worker's last few messages (8 by default, at most 20, first 300 characters of each body), plus whether it is now idle/busy/retry and for how long |
+| `superagent_escalate` | Watchdog only | Move an unfinished ticket to `attention` and wake the current Router, with the reason attached |
 
-工具是全局注册的，宿主不按角色分发。「谁用」一列标 Router 的五个，worker 会话调用时一律被拒
-（按会话 id 认出是不是 worker），否则 worker 可以暂停调度、停掉别人的工单、往别的 worker 里塞话。
-Watchdog 会话也按 id 认：它能用 `tell` / `stop_ticket` / `retry_dead` 和只读工具，
-不能 `delegate`、`pause`，也不能新建或更换 Router（工具和 `/super-router` 都一样）。
+Tools are registered globally; the host does not hand them out by role. The five tools marked Router in the "Used by" column are always rejected when a worker session calls them
+(workers are recognized by session id). Otherwise a worker could pause scheduling, stop other tickets, or push messages into other workers.
+The Watchdog session is also recognized by id: it can use `tell` / `stop_ticket` / `retry_dead` and the read-only tools,
+but cannot `delegate` or `pause`, and cannot create or replace the Router (the same for the tool and for `/super-router`).
 
-## 侧栏面板（需要按「包」安装）
+## Sidebar panel (requires installing as a "package")
 
-会话侧栏里有一个常驻的 **Superagent** 标签（钉在最前，关不掉），点开就是工单总览：
-状态、队列、工单列表（点进去看完整汇报）、插话记录、死信。
+The session sidebar has a permanent **Superagent** tab (pinned first, cannot be closed). Open it for an overview of tickets:
+status, queue, ticket list (click in for the full report), input history, dead letters.
 
-**它只在插件以 package 源安装时才出现。** 这是宿主的行为，不是我们的选择：实测同一份代码，
-`plugins: ["./"]`（目录加载）下宿主报 `features: {server: true}`、没有 `gui`；
-打成 tarball 按 `file:` 安装后变成 `{server: true, gui: true}`，面板才会加载。
-原因是桌面端主进程只读**已安装包**的 `./gui-experimental` 导出。
+**It only appears when the plugin is installed from a package source.** This is the host's behavior, not our choice. Tested with the same code:
+with `plugins: ["./"]` (directory loading) the host reports `features: {server: true}`, with no `gui`;
+packed as a tarball and installed via `file:`, it becomes `{server: true, gui: true}`, and only then does the panel load.
+The reason is that the desktop main process only reads the `./gui-experimental` export of **installed packages**.
 
 ```sh
-pnpm run install:gui   # 构建面板产物 → pnpm pack → 把 opencode.json 指向 tarball
-# 然后重启 OpenCode 应用（不是只重启对话）
+pnpm run install:gui   # build the panel bundle → pnpm pack → point opencode.json at the tarball
+# then restart the OpenCode app (not just the conversation)
 ```
 
-代价：之后改 `src/` 不会自动生效，要重跑 `install:gui`。
-面板的数据仍走下面的本地 HTTP 接口——GUI 运行在桌面窗口里，拿不到服务端插件的存储。
+The cost: after this, changes to `src/` do not take effect on their own; you must rerun `install:gui`.
+The panel's data still goes through the local HTTP interface below — the GUI runs in the desktop window and cannot reach the server plugin's storage.
 
-## 事件入口与面板
+## Event intake and panel
 
-插件在本地起一个小服务（`node:http`，无第三方依赖），同时充当外部事件入口和只读面板。
+The plugin starts a small local service (`node:http`, no third-party dependencies) that serves as both the external event intake and a read-only panel.
 
 ```sh
-# 投一条外部事件
+# Post an external event
 curl -s localhost:7419/trigger -H 'content-type: application/json' -d '{
   "id": "gh-pr-42-c1",
   "source": "github",
@@ -144,270 +146,270 @@ curl -s localhost:7419/trigger -H 'content-type: application/json' -d '{
 }'
 # → {"status":"accepted","reason":"来源标记为请求"}
 
-# 看板
+# Board
 open http://127.0.0.1:7419/
-open http://127.0.0.1:7419/ticket/T-xxxx      # 单个工单：汇报全文、插话记录、队列消息
-open http://127.0.0.1:7419/dead               # 死信：放弃投递的消息与失败原因
+open http://127.0.0.1:7419/ticket/T-xxxx      # one ticket: full report, input history, queued messages
+open http://127.0.0.1:7419/dead               # dead letters: messages given up on, with failure reasons
 
-# 机器可读
+# Machine-readable
 curl -s localhost:7419/api/board
 curl -s localhost:7419/api/ticket/T-xxxx
 curl -s localhost:7419/api/dead
 ```
 
-三个页面共用同一份内联 HTML，由前端按路径选视图，没有外部资源、没有构建步骤。
-（装了侧栏面板之后这三页就是备用视图；数据接口和面板完全一样。）
-详情页加载工单**完整汇报**（`reportLimit` 截断只影响投给 Router 的那一份，全文一直留在工单里）、
-投给 worker 的插话记录、以及属于这个工单的队列消息（死信会标出来并给失败原因）。
+The three pages share one inline HTML page; the front end picks the view by path. No external resources, no build step.
+(Once the sidebar panel is installed, these three pages are a fallback view; the data interface is exactly the same as the panel's.)
+The detail page loads the ticket's **full report** (`reportLimit` truncation only affects the copy delivered to the Router; the full text always stays in the ticket),
+the input history delivered to the worker, and the queued messages belonging to this ticket (dead letters are marked, with the failure reason).
 
-字段只有 `body` 必填。`id` 缺省时按来源 + 正文指纹生成，`thread` 缺省等于 `id`，
-`source` 取值 `http`/`github`/`im`/`manual`，`hint` 取 `request`（来源确认是请求）或 `noise`（已知噪音）。
+Only `body` is required. When `id` is missing it is generated from the source + a fingerprint of the body; `thread` defaults to `id`;
+`source` is one of `http`/`github`/`im`/`manual`; `hint` is `request` (the source confirms it is a request) or `noise` (known noise).
 
-尺寸上限写在解析层，不靠 HTTP 层兜：正文 4096 字符（超了直接拒，不截断——截一半的请求会让人
-以为收到了完整内容），`title` 60、`id`/`thread`/`from` 各 200。
+Size limits live in the parsing layer, not as an HTTP-layer fallback: body 4096 characters (over that it is rejected outright, not truncated — a request cut in half makes people
+think the full content arrived), `title` 60, `id`/`thread`/`from` 200 each.
 
-准入是两级：程序层只按**确定性条件**筛——空内容、`hint: "noise"`、发件人不在 `allowedSenders` 里；
-内容值不值得做是语义判断，**一律交给模型**。以前有一条「短于 8 字就拒」，已删掉：它会把「修复登录bug」
-这种完整的中文请求挡在门外，正文长度说明不了任何事。
+Admission has two levels. The program filters only on **deterministic conditions**: empty content, `hint: "noise"`, sender not in `allowedSenders`.
+Whether the content is worth doing is a semantic judgment and is **always left to the model**. There used to be a rule "reject if shorter than 8 characters"; it has been removed: it would block
+a complete Chinese request like "修复登录bug" (fix the login bug). Body length says nothing.
 
-`allowedSenders` 按来源分开写：`"github:alice"` 放行一个人，`"manual:*"` 放行整个来源；没有 `from` 的事件
-只能靠 `来源:*` 放行。不配 = 不限制，只适合入口只有你自己碰得到的时候；配成空数组 = 谁都不放行；
-配成非数组类型按空名单处理（宁可收紧，不悄悄放开）。**注意 `from` 是调用方自己填的，HTTP 入口没有鉴权**——
-名单的前提是往 `/trigger` 投事件的适配器可信、如实填写 `from`。
+`allowedSenders` is written per source: `"github:alice"` lets one person through, `"manual:*"` lets a whole source through. Events without `from`
+can only be let through by `source:*`. Not set = no restriction, which is only suitable when nobody but you can reach the intake. Set to an empty array = nobody is let through.
+Set to a non-array type = treated as an empty list (better too strict than quietly open). **Note that `from` is filled in by the caller itself, and the HTTP intake has no authentication** —
+the list assumes the adapter posting events to `/trigger` is trusted and fills in `from` truthfully.
 
-同一条事件（同 source + 同 id）只处理一次，回执保留 7 天。通过准入的事件**原文**按同一个去重键存下来，
-和回执一起过期。
+The same event (same source + same id) is processed only once; receipts are kept for 7 days. The **original text** of an admitted event is stored under the same dedup key
+and expires with the receipt.
 
-事件投给 Router 时带一个「事件编号」，并内联这条会话流（`thread`）上已有的工单（最多 5 张：编号、短名、状态）。
-Router 自己判断：说的是已有工单那件事，就 `tell` 过去；是新的、值得做的事，就
-`superagent_delegate({ trigger_id })`——worker 收到的是系统存的事件原文，不是 Router 的转述；
-不值得做就用一句话说明跳过。同一条事件只能派一次（那一单被 stop 之后可以重派）。工单会记下 `origin`
-（source / threadKey / triggerKey）。提示词里明确写了「不要为了显得勤快而派单」，因为每一单都占并发名额、烧 token。
+When an event is delivered to the Router, it carries an "event number" and inlines the existing tickets on this thread (`thread`) (at most 5: number, short name, status).
+The Router decides for itself: if it is about an existing ticket, it `tell`s that ticket; if it is a new thing worth doing, it calls
+`superagent_delegate({ trigger_id })` — the worker receives the original event text stored by the system, not the Router's retelling;
+if it is not worth doing, it explains the skip in one sentence. The same event can only be dispatched once (it can be dispatched again after that ticket is stopped). The ticket records its `origin`
+(source / threadKey / triggerKey). The prompt says plainly "do not dispatch just to look busy", because every ticket takes a concurrency slot and burns tokens.
 
-这只是「订阅与直通」的前置一小步：后续事件**仍然经过 Router**，没有 thread → 会话的直通。
+This is only a small first step toward "subscribe and pass-through": later events **still go through the Router**; there is no thread → session pass-through.
 
-**插件只在服务进程启动时跑一次 `setup`。** 所以第一次装、或者改了插件代码之后，要重启 OpenCode
-服务/应用，面板和事件入口才会出现；只重启对话不行。没起服务时 12 个工具照常可用，只是没有面板。
+**The plugin runs `setup` only once, when the server process starts.** So after the first install, or after changing the plugin code, you must restart the OpenCode
+server/app before the panel and event intake appear; restarting only the conversation is not enough. When the service is not started, the 12 tools still work; there is just no panel.
 
-**安全边界**：默认只绑 `127.0.0.1`，没有鉴权。不要直接暴露到公网；要接 GitHub webhook 就让
-`gh webhook forward` 或内网反向代理转发过来。
+**Security boundary**: by default it binds only to `127.0.0.1`, with no authentication. Do not expose it directly to the internet. To receive GitHub webhooks, have
+`gh webhook forward` or an internal reverse proxy forward them in.
 
-绑回环挡得住外部网络，**挡不住你自己浏览器里的网页**。所以还有两道闸：
+Binding to loopback blocks the outside network, but **does not block web pages in your own browser**. So there are two more gates:
 
-- `/trigger` 只收 `content-type: application/json`，其它一律 415。`text/plain` 是浏览器的 CORS 简单请求，
-  不发预检，任意网页都能拿它往本机回环发 POST；一旦写得进来，就是一次「Router 判断 + 派单」，
-  而 worker 是 `shell/edit/execute` 全放开的会话——等于一次网页访问换来本机命令执行。
-  要求 JSON 之后这类请求会触发预检，而本服务不回任何 CORS 头，浏览器就发不出去。
-- 校验 `Host` 是回环名（`127.0.0.1`/`localhost`/`::1`）或显式绑定的地址，且端口一致，否则 403。
-  这条挡 DNS rebinding：攻击者把域名解析到 `127.0.0.1`，但请求里的 `Host` 仍是攻击者域名。
-  **它对所有路由生效，包括面板页和只读的 `/api/*`**：rebinding 之后攻击者页面与本服务同源，
-  读接口不需要 CORS 头就能拿到工单的请求原文和汇报全文。
+- `/trigger` only accepts `content-type: application/json`; everything else gets 415. `text/plain` is a CORS simple request for browsers:
+  no preflight is sent, so any web page could use it to POST to local loopback. Once a write gets in, it means one round of "Router judgment + dispatch",
+  and the worker is a session with `shell/edit/execute` fully open — a single page visit turns into command execution on this machine.
+  Requiring JSON makes such requests trigger a preflight, and this service sends no CORS headers, so the browser cannot send them.
+- `Host` is checked to be a loopback name (`127.0.0.1`/`localhost`/`::1`) or the explicitly bound address, with a matching port; otherwise 403.
+  This blocks DNS rebinding: the attacker resolves a domain to `127.0.0.1`, but the `Host` in the request is still the attacker's domain.
+  **It applies to all routes, including the panel pages and the read-only `/api/*`**: after rebinding, the attacker's page is same-origin with this service,
+  and it can read the ticket request text and full reports through the read endpoints without any CORS headers.
 
-## 几个不只是接线的地方
+## Parts that are more than wiring
 
-**模型失败自动切换。**
-宿主遇到连不上、超时、限流、5xx 会**无限重试同一个模型**，不报失败。worker、Router、Watchdog 用的是同一家提供商的话，
-它一坏三者一起卡住，也就没人能把「卡住了」告诉你。所以插件挂在宿主的 `retry` 钩子上：
-本工作区的 worker / Router / Watchdog 在同一模型上连续失败 `failoverAttempts` 次（限流第一次），
-就 `switchModel` 到候选列表里下一个**不同提供商**、且不在冷却的模型，并让宿主立刻重试；失败的那家冷却
-`failoverCooldownMinutes` 分钟，期间新派的单也跳过它。鉴权失败、请求本身有错不换（换了也救不了，该让人知道）。
-候选都用不了时不动宿主的重试，交给 Watchdog 的 `retrying` 信号。用户自己开的会话不碰。
-`superagent_health` 的 `failover` 里看得到候选、冷却中的提供商和最近几次切换。
-只按提供商 id 区分：两个 id 不同但走同一个中转地址的提供商，换过去照样失败，再过门槛会接着往下换——候选里最好放一个走别的线路的。
-2026-12-10 在真实宿主上验过：换模型后下一次尝试就用新模型。
+**Model failover.**
+When the host hits a connection failure, timeout, rate limit or 5xx, it **retries the same model forever** and never reports a failure. If workers, Router and Watchdog use the same provider,
+one outage stalls all three, and nobody is left to tell you "it is stuck". So the plugin hooks into the host's `retry` hook:
+when a worker / Router / Watchdog in this workspace fails `failoverAttempts` times in a row on the same model (the first time for rate limiting),
+it calls `switchModel` to the next model in the candidate list that is from a **different provider** and not in cooldown, and has the host retry at once. The failed provider cools down for
+`failoverCooldownMinutes` minutes, and newly dispatched tickets skip it during that time. Authentication failures and errors in the request itself do not switch (switching cannot fix them; a person should know).
+When no candidate is usable, it leaves the host's retries alone and hands off to the Watchdog's `retrying` signal. Sessions the user opened are not touched.
+The `failover` field of `superagent_health` shows the candidates, the providers in cooldown and the last few switches.
+Providers are told apart only by provider id: two providers with different ids that go through the same relay address will fail again after a switch, and once past the threshold it keeps moving down the list — it is best to include a candidate that goes through a different route.
+Verified on a real host on 2026-12-10: after a switch, the next attempt uses the new model.
 
-**调度会话动手的工具闸。**
-Router / Watchdog 的权限规则里有 `shell`/`edit`/`subagent` 等 deny，但宿主把用户全局配置里的规则追加在 agent 规则**后面**，
-后面的盖前面的：全局里写了 `subagent general allow`，只挂了 `super-router` agent、没有会话级规则的会话就真能开子代理改文件（实测过）。
-所以插件还把宿主的 `shell`/`edit`/`write`/`execute`/`subagent` 等内置工具包了一层：调用方的 agent 是 `super-router`/`super-watchdog`，
-或者会话是现在的 / 换下来的 Router、Watchdog，就直接返回拒绝，不执行。判断出错时放行（权限规则仍在第一道）。
-`superagent_health` 的 `dispatcher_guard` 列出实际包上了哪些工具。2026-12-10 在真实宿主上验过：模型发起的 subagent 调用被拒，拒绝原因能传到模型。
+**Tool gate for dispatcher sessions.**
+The permission rules of the Router / Watchdog deny `shell`/`edit`/`subagent` and so on, but the host appends the rules from the user's global config **after** the agent rules,
+and later rules override earlier ones: if the global config has `subagent general allow`, a session that only has the `super-router` agent and no session-level rules really can start subagents and change files (tested).
+So the plugin also wraps the host's built-in tools such as `shell`/`edit`/`write`/`execute`/`subagent`: if the caller's agent is `super-router`/`super-watchdog`,
+or the session is the current or a replaced Router or Watchdog, it returns a rejection and does not run the tool. If the check itself errors, the call is let through (the permission rules are still the first line).
+The `dispatcher_guard` field of `superagent_health` lists which tools were actually wrapped. Verified on a real host on 2026-12-10: a subagent call started by the model is rejected, and the rejection reason reaches the model.
 
-**投递是持久队列，不是一次调用。**
-`report` / `tell` / 恢复消息都先落盘成 Effect，再由 2 秒一轮的队列真的送进会话。失败按 2s→4s→8s→16s→60s 退避重试，
-5 次放弃。放弃的**不删除**，留在存储里给 `superagent_health` 看。暂停时队列挂起，不投也不丢。
-投递 id 是「前缀-工单-毫秒-进程内序号」：只用毫秒的话，同一毫秒对同一工单入队两条会互相覆盖、丢一条。
+**Delivery is a persistent queue, not a single call.**
+`report` / `tell` / recovery messages are first written to disk as an Effect, then a queue that runs every 2 seconds actually delivers them into the session. Failures are retried with backoff 2s→4s→8s→16s→60s,
+and given up after 5 attempts. Given-up ones are **not deleted**; they stay in storage for `superagent_health` to show. While paused, the queue holds: nothing is delivered and nothing is lost.
+A delivery id is "prefix-ticket-milliseconds-in-process sequence number": with milliseconds alone, two entries queued for the same ticket in the same millisecond would overwrite each other and one would be lost.
 
-送进会话有两种方式：`queue` 等会话整个回合结束才到，`steer` 在它当前这一步结束后就到，不打断这一步。
-`tell` 用 `steer`——用 `queue` 的话补充多半在 worker 汇报完之后才到，成了马后炮；汇报投给 Router 仍用 `queue`。
-这两种的语义取自宿主的类型注释，**未在真实宿主验证**。
+There are two ways to deliver into a session: `queue` arrives only after the session's whole turn ends; `steer` arrives after its current step ends, without interrupting that step.
+`tell` uses `steer` — with `queue`, the addition would usually arrive after the worker has already reported, too late to matter. Reports delivered to the Router still use `queue`.
+The semantics of these two come from the host's type comments, **not verified on a real host**.
 
-**汇报去重 + 截断。**
-`status + 正文` 算指纹，指纹相同**且这条汇报不会改变工单状态**才算重复，只投一次；内容变了照常投。
-多出来的那个条件是为了这种情况：worker 提问 → 有人答复（工单回到 `open`）→ worker 原样再问一遍。
-只比指纹的话这次不投，工单进了 `attention`，Router 却没被叫醒。
-投给 Router 的正文超过 `reportLimit` 会截断，并提示用 `ticket_detail` 看全文——这是文章里 Inline & Spill 的最小版本。
+**Report dedup + truncation.**
+A fingerprint is computed from `status + body`. A report counts as a duplicate, and is delivered only once, only if the fingerprint matches **and the report would not change the ticket's status**. If the content changed, it is delivered as usual.
+The extra condition is for this case: the worker asks a question → someone answers (the ticket goes back to `open`) → the worker asks the exact same question again.
+Comparing only fingerprints, this one would not be delivered: the ticket would go to `attention`, but the Router would not be woken.
+A body delivered to the Router that exceeds `reportLimit` is truncated, with a hint to use `ticket_detail` for the full text — this is the minimal version of Inline & Spill from the paper.
 
-**已结束的工单不收迟到汇报。**
-`stopped`/`failed`/`dropped` 之后什么都不收；`done` 之后只收 `failed`（收尾时报错是有效信息）。不收的既不记录，
-也不转给 Router——转过去等于叫醒它处理一张已经结束的单，可能触发重派。原样重试的仍按「内容相同」处理。
+**Finished tickets do not accept late reports.**
+After `stopped`/`failed`/`dropped`, nothing is accepted; after `done`, only `failed` is accepted (an error while wrapping up is useful information). Rejected reports are neither recorded
+nor forwarded to the Router — forwarding would wake it to handle a ticket that is already over, which could trigger a re-dispatch. Exact retries are still treated as "same content".
 
-**重启后会续跑。**
-启动时扫描 `open` 状态的工单：worker 会话还在就投一条「进程重启过，接着做」；会话没了就标 failed。
-`attention`（等人拍板）的不恢复——自动唤醒等于替人做了决定。
+**Work resumes after a restart.**
+At startup, tickets in `open` status are scanned: if the worker session still exists, it is sent a message "the process restarted, carry on" ("进程重启过"); if the session is gone, the ticket is marked failed.
+Tickets in `attention` (waiting for a person to decide) are not resumed — waking them automatically would be making the decision for that person.
 
-**每个工作区的数据是隔开的。**
-宿主给插件的存储是**整个插件一份**，而 `setup` 是每个打开的目录各跑一遍。所以插件自己给所有键加了一个由目录派生的前缀
-（`src/host/scope.ts`）：工单、投递队列、回执、「谁是 Router」、暂停状态都是每个工作区各一份。
-不隔开的后果实际发生过：两个工作区的面板显示同一批工单；各起一套队列、恢复扫描、空闲钩子和 Watchdog 作用在同一批工单上；
-后加载的目录从存储里读到别人的 Router，把它当成自己的并「归回当前项目」——一个用了一天的 Router 会话被搬进了另一个项目。
-隔离之前写下的记录混在不带前缀的键下：每个工作区第一次启动时把 worker 会话在自己目录里的工单（和它们的排队消息）认领过来，
-认不出主人的留在原处不再读。旧的 Router 指针不认领，各工作区从自己派生的 Router 重新开始。
-**未在真实宿主验证**（假宿主上测了多工作区共用存储的情形）。已知认领不到的：旧版本按工单隔离工作目录时派出的工单（它的会话目录不是工作区目录）。
+**Each workspace's data is kept separate.**
+The storage the host gives a plugin is **one copy for the whole plugin**, while `setup` runs once for each open directory. So the plugin adds a prefix derived from the directory to every key itself
+(`src/host/scope.ts`): tickets, delivery queue, receipts, "who is the Router" and pause state each have one copy per workspace.
+The consequences of not separating them actually happened: the panels of two workspaces showed the same tickets; each started its own queue, recovery scan, idle hook and Watchdog acting on the same tickets;
+the directory loaded later read someone else's Router from storage, took it as its own and "moved it back to the current project" — a Router session that had been used for a day was moved into another project.
+Records written before isolation sit under unprefixed keys: on its first start, each workspace claims the tickets whose worker sessions are in its own directory (and their queued messages);
+those whose owner cannot be identified stay where they are and are no longer read. Old Router pointers are not claimed; each workspace starts over from its own derived Router.
+**Not verified on a real host** (the case of multiple workspaces sharing storage was tested on a fake host). Known not to be claimed: tickets dispatched when older versions isolated the working directory per ticket (their session directory is not the workspace directory).
 
-**Router 结构上不能动手。**
-`shell` / `edit` / `execute` / `subagent` 四个权限动作直接 deny，不是靠提示词劝。
-opencode 的 agent 没有工具白名单字段，权限是唯一等价手段（DSH 用的是工具白名单）。
-`subagent` 那条容易漏：不禁的话 Router 可以派子代理替它动手，等于绕过前三条。
+**The Router structurally cannot do work.**
+The four permission actions `shell` / `edit` / `execute` / `subagent` are denied outright, not argued against in the prompt.
+OpenCode agents have no tool allowlist field; permissions are the only equivalent means (DSH uses a tool allowlist).
+`subagent` is easy to miss: without denying it, the Router can send a subagent to do the work for it, which bypasses the first three.
 
-**但只写 deny 不够，只读的动作要明确放行。**
-宿主对一个动作的判定是：按顺序找匹配的规则，后面的盖前面的，**一条都没匹配上就弹框问人**。
-内置的 agent 规则表开头有一条「全部放行」打底，所以普通会话里读文件、glob、grep 从不弹框；
-`super-router` 是从零建的 agent，原先只有四条 deny，于是它每 glob 一次就问一次，比普通会话还麻烦
-（实际遇到过：让 Router 总结一段粘贴的文本，连弹四次）。无人值守时更糟——被汇报、事件或定时叫醒的会话
-弹出权限框没人点，就一直卡着。
+**But deny alone is not enough; read-only actions must be explicitly allowed.**
+The host decides an action like this: it looks through matching rules in order, later rules override earlier ones, and **if no rule matches at all, it pops up a dialog to ask a person**.
+The built-in agent rule table starts with an "allow everything" base rule, so in a normal session reading files, glob and grep never pop up a dialog;
+`super-router` is an agent built from scratch and originally had only four deny rules, so it asked once for every glob, which was worse than a normal session
+(this actually happened: asking the Router to summarize a pasted text popped up four dialogs in a row). Unattended it is worse — a session woken by a report, an event or a timer
+pops up a permission dialog nobody clicks, and stays stuck.
 
-现在 Router 和 Watchdog 共用一份规则（`src/host/permissions.ts`）：`read` / `glob` / `grep` / `webfetch` /
-`websearch` / `question` 放行，`.env` 仍然要问，四个动手的动作 deny。**没有照抄「全部放行」**：那样 MCP server
-的写能力工具也会被一并放开，而它们「没匹配上所以要问人」恰好是一道保险。旧版本建的 Router 会话在启动时补上新规则，
-会话上别人加的规则（你点过的「始终允许」）留着，我们的 deny 排在最后。
-规则「后面的盖前面的」是从内置 agent 的规则表推出来的，**没有在真实宿主上单独验证**。
+Now the Router and the Watchdog share one rule set (`src/host/permissions.ts`): `read` / `glob` / `grep` / `webfetch` /
+`websearch` / `question` are allowed, `.env` still asks, and the four work actions are denied. **"Allow everything" was not copied**: that would also open up the write tools of MCP servers,
+and their "no rule matched, so ask a person" behavior happens to be a safeguard. Router sessions created by older versions get the new rules added at startup;
+rules others added to the session (the "always allow" you clicked) are kept, and our deny rules go last.
+"Later rules override earlier ones" is inferred from the built-in agent rule table, **not verified separately on a real host**.
 
-**但它管不到 MCP 工具。** 如果你在配置里装了带写能力的 MCP server（filesystem、github 之类），
-Router 照样能调，那四条 deny 拦不住——MCP 工具的权限动作按 server 名生成，插件没法通用枚举。
-要彻底锁死，只能在 MCP 配置里对 Router 单独 deny，或者干脆不给它带写能力的 server。
+**But it does not cover MCP tools.** If you installed MCP servers with write capabilities in your config (filesystem, github and the like),
+the Router can still call them, and those four deny rules do not stop it — the permission actions of MCP tools are generated from the server name, and the plugin cannot enumerate them generically.
+To lock it down fully, deny them for the Router specifically in the MCP config, or simply do not give it servers with write capabilities.
 
-**worker 不挂在 Router 下面。**
-worker 会话是顶层会话，不是 Router 的子会话。原因是子会话会**继承父会话的权限**，
-于是 Router 的 `shell/edit` deny 会原样落到 worker 头上，worker 什么都做不了；
-`parentID` 还会让 worker 撞上宿主的子代理深度上限，并让宿主额外推一条重复的完成通知。
-代价是 worker 会混在会话列表里。
+**Workers are not under the Router.**
+Worker sessions are top-level sessions, not child sessions of the Router. The reason is that a child session **inherits its parent's permissions**,
+so the Router's `shell/edit` deny would land on the worker as is, and the worker could do nothing;
+`parentID` would also make workers hit the host's subagent depth limit, and make the host push an extra duplicate completion notice.
+The cost is that workers are mixed into the session list.
 
-**投递失败不会无声无息。**
-5 次退避重试后放弃，那条 Effect 留在存储里，失败原因记在对应工单的 `deliveryFailure` 字段上
-（不覆盖工单的 `report`，汇报原文是唯一的全文留底）。没结束的工单同时被拉到 `attention`；
-已结束的工单状态不变，但同样被标记——「已完成」那条汇报没送到 Router，看状态是看不出来的。
-两种都会出现在 `superagent_health` 的 `needs_person` 和面板的「需要人看」里。
-`superagent_retry_dead` 重发，那条消息送到后标记自动清掉。
+**Delivery failures are not silent.**
+After 5 backoff retries the delivery is given up. That Effect stays in storage, and the failure reason is recorded in the ticket's `deliveryFailure` field
+(it does not overwrite the ticket's `report`; the original report text is the only full copy). An unfinished ticket is also moved to `attention`;
+a finished ticket keeps its status but is marked the same way — the status alone would not show that the "done" report never reached the Router.
+Both show up in `needs_person` of `superagent_health` and in the panel's "needs a person" ("需要人看") section.
+`superagent_retry_dead` resends; once that message is delivered the mark is cleared automatically.
 
-**worker 没汇报就停住，会被发现。**
-挂在宿主的 `session.hook("experimental.idle")` 上：会话做完模型工作、没有待处理输入、即将空闲时触发。
-worker 停下时工单还是 `open`，说明它没用 `report` 收尾：第一次由系统直接催它汇报，不惊动 Router；
-再犯就把工单拉到 `attention` 并叫醒 Router（消息标题「没汇报就停了」），并发名额随之放出。
-它自己名下还有后台工作、或者还有投给它的消息在队列里时不判。
-**未在真实宿主验证**，只在假宿主上测过。宿主在会话被中断或模型调用失败后不触发这个钩子，
-那种情况由下面的状态监听兜。
+**A worker that stops without reporting is noticed.**
+Hooked into the host's `session.hook("experimental.idle")`: it fires when a session has finished its model work, has no pending input, and is about to go idle.
+If the ticket is still `open` when the worker stops, the worker did not finish with `report`. The first time, the system nudges it directly to report, without disturbing the Router;
+the second time, the ticket is moved to `attention` and the Router is woken (message title "stopped without reporting", "没汇报就停了"), and the concurrency slot is freed.
+No judgment is made while it still has background work of its own, or while messages for it are still in the queue.
+**Not verified on a real host**, only tested on a fake host. The host does not fire this hook after a session is interrupted or a model call fails;
+that case is covered by the status listener below.
 
-**Watchdog：两层，只有第二层用模型。**
-第一层是状态监听（`host/activity.ts`），不用模型：订阅宿主的 `session.status` 事件，在内存里记下每个会话
-现在是 idle / busy / retry、从什么时候起。它补空闲钩子的洞：worker 变成 idle，5 秒后还是 idle、
-空闲钩子没来过、工单还是 `open`、也没有投给它的消息在队列里，就认定它是被中断或模型调用失败后停住的——
-工单拉到 `attention`，叫醒现在的 Router（「停住了，没有汇报」）。**不叫醒 worker**：停住可能是人在界面里手动按的停，
-自动把它叫起来等于跟人对着干。
+**Watchdog: two layers, only the second uses a model.**
+The first layer is the status listener (`host/activity.ts`), with no model: it subscribes to the host's `session.status` events and records in memory whether each session
+is now idle / busy / retry, and since when. It fills the hole in the idle hook: if a worker becomes idle and is still idle 5 seconds later,
+the idle hook has not fired, the ticket is still `open`, and no messages for it are in the queue, it is judged to have stopped after an interruption or a failed model call —
+the ticket is moved to `attention` and the current Router is woken ("stopped, no report", "停住了，没有汇报"). **The worker is not woken**: the stop may have been a person pressing stop in the UI,
+and waking it automatically would be working against that person.
 
-第二层是 Watchdog 会话（标题 `⚡ Super Watchdog`，agent `super-watchdog`）。每 `watchdogIntervalMinutes` 分钟
-用纯函数（`core/watchdog.ts`）收集一次信号，只有四种：
+The second layer is the Watchdog session (title `⚡ Super Watchdog`, agent `super-watchdog`). Every `watchdogIntervalMinutes` minutes
+it collects signals with a pure function (`core/watchdog.ts`). There are only four:
 
-| 信号 | 条件 |
+| Signal | Condition |
 |---|---|
-| `stalled` | 工单 `open`，worker 是 busy，且距最近一次汇报/输入、距它进入 busy 都超过 `stalledMinutes` |
-| `retrying` | 工单 `open`，worker 处在 retry 超过 5 分钟 |
-| `undelivered` | 工单带 `deliveryFailure`（不管结束没有） |
-| `queue-stuck` | 没暂停，却有未死的消息到期超过 5 分钟还没投出去 |
+| `stalled` | Ticket is `open`, the worker is busy, and both the time since the last report/input and the time since it became busy exceed `stalledMinutes` |
+| `retrying` | Ticket is `open`, the worker has been in retry for more than 5 minutes |
+| `undelivered` | Ticket has `deliveryFailure` (finished or not) |
+| `queue-stuck` | Not paused, yet a message that is not dead has been due for more than 5 minutes and is still not delivered |
 
-暂停时只报 `undelivered`：暂停是人的决定，那段时间不动是正常的。同一个信号 30 分钟内不重复报，消失过再出现的立刻报。
-**没有新信号就什么都不做，不叫醒模型。**有才建（或复用）Watchdog 会话，投一条摘要：每个信号一行，
-不内联汇报全文。会话 id 由宿主生成并存进存储，存的会话没了就重建——不用派生的固定 id，因为那种会话在根提交被改写后
-会挂在旧项目下找不到（Router 踩过）。
+While paused, only `undelivered` is reported: a pause is a person's decision, and nothing moving during it is normal. The same signal is not reported again within 30 minutes; one that went away and came back is reported at once.
+**With no new signals it does nothing and does not wake a model.** Only when there are some does it create (or reuse) the Watchdog session and deliver a summary: one line per signal,
+without inlining full reports. The session id is generated by the host and saved in storage; if the saved session is gone, it is recreated — a derived fixed id is not used, because such a session gets stuck under the old project
+and cannot be found after the root commit is rewritten (the Router ran into this).
 
-Watchdog 和 Router 一样 deny `shell` / `edit` / `execute` / `subagent`，只通过 superagent 工具行动：先用
-`worker_trace` 看 worker 最近几步，正常推进就不管；原地打转就 `tell` 一条具体指示（提示词里要求同一张工单只催一次）；
-跑偏了或催过没用就 `escalate` 交给 Router；只有明显空转烧 token 才 `stop_ticket`；死信用 `retry_dead`。
+Like the Router, the Watchdog denies `shell` / `edit` / `execute` / `subagent` and acts only through superagent tools: first it uses
+`worker_trace` to look at the worker's last few steps, and leaves it alone if it is making progress; if it is going in circles, it `tell`s one concrete instruction (the prompt requires nudging the same ticket only once);
+if it has gone off track or the nudge did not help, it hands off to the Router with `escalate`; only for obvious idle spinning that burns tokens does it `stop_ticket`; for dead letters it uses `retry_dead`.
 
-局限：内存表只记插件启动之后的状态变化，重启后到下一次变化之前所有会话都是「未知」，那段时间不会有 `stalled`/`retrying`。
-它和插件在同一个进程里，进程死了它也死——不是独立的外部控制回路。投递队列真的不转时，投给 Watchdog 的那条消息也一样送不出去。
-**全部未在真实宿主验证**：`ctx.event.subscribe`、`session.context` 只对过类型定义，测试用的是假宿主。
+Limits: the in-memory table only records status changes after the plugin starts. After a restart, until the next change, every session is "unknown", and there will be no `stalled`/`retrying` during that time.
+It runs in the same process as the plugin; if the process dies, it dies too — it is not an independent external control loop. If the delivery queue really stops moving, the message to the Watchdog cannot be delivered either.
+**None of it is verified on a real host**: `ctx.event.subscribe` and `session.context` were only checked against type definitions, and tests use a fake host.
 
-**Router 可以新建和更换。**
-「谁是 Router」是存储里的一个指针，不是写死的会话。换的理由都很实际：原来的会话在界面里找不到了、
-上下文攒得太长、或者被聊坏了。两个入口做的是同一件事：
+**Routers can be created and replaced.**
+"Who is the Router" is a pointer in storage, not a hard-coded session. The reasons to replace it are practical: the original session can no longer be found in the UI,
+its context has grown too long, or the conversation has gone bad. The two entry points do the same thing:
 
-| 斜杠命令（不经过模型） | 工具 | 做什么 |
+| Slash command (does not go through the model) | Tool | What it does |
 |---|---|---|
-| `/super-router` | `superagent_router({action:"status"})` | 现在的 Router 是哪个会话、换下来过哪些 |
-| `/super-router new` | `superagent_router({action:"new"})` | 新建一个干净的 Router 会话并切过去 |
-| `/super-router here` | `superagent_router({action:"adopt"})` | 把当前这个会话设为 Router |
-| `/super-router <会话id>` | `superagent_router({action:"adopt", session_id})` | 把指定会话设为 Router |
+| `/super-router` | `superagent_router({action:"status"})` | Which session is the current Router, and which have been replaced |
+| `/super-router new` | `superagent_router({action:"new"})` | Create a clean Router session and switch to it |
+| `/super-router here` | `superagent_router({action:"adopt"})` | Make the current session the Router |
+| `/super-router <session id>` | `superagent_router({action:"adopt", session_id})` | Make the given session the Router |
 
-换的时候在途的东西一起带走：还在跑的工单改向新 Router 汇报（汇报目标是按「现在的 Router」算的，
-不是派单时的那个）；还没送到旧 Router 的消息（含死信）改投给新的；新 Router 会收到一条交接说明，
-列出没结束和需要人看的工单（只给编号、短名、状态、最近汇报的第一行，不叫醒它）。
+Things in flight move along with the switch: running tickets report to the new Router instead (the report target is computed from "the current Router",
+not the one at dispatch time); messages not yet delivered to the old Router (including dead letters) are redirected to the new one; the new Router receives a handover note
+listing unfinished tickets and tickets that need a person (only number, short name, status and the first line of the latest report; it is not woken).
 
-旧会话不删，历史还在，只是标题改成「已停用」，并且不能再调度——它调 `delegate`/`tell`/`pause` 等会被拒，
-提示现在的 Router 是谁。想换回去，在旧会话里 `/super-router here` 就行。
-接管一个已有会话时，`shell`/`edit`/`execute`/`subagent` 的 deny 会写到**会话**上，不只是切 agent——
-否则在界面里把 agent 切走，这个会话就又能动手了。worker 会话不能被设为 Router，worker 也不能换 Router。
-重启后沿用换过的那个；它要是被删了，就建一个全新的，不会把停用的捡回来；存储里的记录丢了才退回派生 id。
+The old session is not deleted and its history remains, but its title is changed to "retired" ("已停用"), and it can no longer dispatch — its calls to `delegate`/`tell`/`pause` and so on are rejected,
+with a note saying who the current Router is. To switch back, run `/super-router here` in the old session.
+When an existing session is adopted, the `shell`/`edit`/`execute`/`subagent` deny is written onto the **session**, not just by switching the agent —
+otherwise switching the agent away in the UI would let the session do work again. A worker session cannot be made the Router, and a worker cannot replace the Router.
+After a restart the replaced-in Router is kept. If it was deleted, a brand-new one is created; a retired one is not picked back up. Only if the record in storage is lost does it fall back to the derived id.
 
-**未在真实宿主验证**：斜杠命令的注册（`ctx.command.transform`）、给已有会话改权限（`session.update({permissions})`）、
-以及命令结果以 synthetic 消息写回会话后在界面里的样子。
+**Not verified on a real host**: registration of the slash command (`ctx.command.transform`), changing permissions on an existing session (`session.update({permissions})`),
+and how command results look in the UI after being written back to the session as synthetic messages.
 
-**Router 转交原话，不改写。**
-`delegate` 的 `request` 放用户原话（几轮才说清的就按先后拼起来），提示词明确不让 Router 拆步骤、定方案、
-写验收标准——那是 worker 的活，它的模型更强、看得到代码。确实要补背景用可选的 `note`：只写归属和用户明确说过的限制，
-上限 200 字，超了直接拒，不截断。外部事件用 `trigger_id`，原文由系统交给 worker。
+**The Router passes on your exact words, without rewriting.**
+The `request` of `delegate` holds the user's exact words (if it took several turns to make clear, they are joined in order). The prompt explicitly tells the Router not to split steps, decide on a solution or
+write acceptance criteria — that is the worker's job; its model is stronger and it can see the code. If background really must be added, use the optional `note`: only what it belongs to and limits the user stated explicitly,
+at most 200 characters; over that it is rejected outright, not truncated. External events use `trigger_id`, and the system hands the original text to the worker.
 
-**结束了的工单可以续跑。**
-对 `done`/`failed` 的工单 `tell`，工单重新打开，worker 在原来的会话里接着做，之前的上下文还在。
-`stopped` 不行——那是人的决定，要接着做得重新派单。续跑**不检查并发上限**。
+**Finished tickets can continue.**
+`tell` on a `done`/`failed` ticket reopens it, and the worker carries on in its original session, with its earlier context still there.
+`stopped` cannot — that was a person's decision; to carry on, dispatch again. Continuing **does not check the concurrency limit**.
 
-**工作目录：所有 worker 共用一个工作区。**
-所有 worker 在同一个工作区里干活。提示词明确禁止切分支、`git stash`/`reset`/`checkout`
-掉别人的改动，只改和自己任务有关的文件、只 `add` 自己的文件——同一个检出里切分支会互相踩。
-worker 之间的隔离是**上下文**隔离（每张工单一个独立会话），不是文件系统隔离。
+**Working directory: all workers share one workspace.**
+All workers work in the same workspace. The prompt explicitly forbids switching branches, or `git stash`/`reset`/`checkout`
+away others' changes; workers change only files related to their own task and `add` only their own files — switching branches in the same checkout would make them step on each other.
+Isolation between workers is **context** isolation (one separate session per ticket), not file system isolation.
 
-**旧数据。** 存储里可能还留着旧版本写下的工单：带 `speculative` / `speculationReason` / `directory` 字段，或者状态是 `dropped`。
-多出来的字段直接忽略；`dropped` 按终态对待——不收汇报、不收补话、不占并发名额，也不挡同一条事件重新派单。
+**Old data.** Storage may still hold tickets written by older versions: with `speculative` / `speculationReason` / `directory` fields, or with status `dropped`.
+Extra fields are ignored; `dropped` is treated as a terminal state — no reports, no additions, no concurrency slot, and it does not block the same event from being dispatched again.
 
-## 结构
+## Structure
 
 ```
 src/
-├── core/           纯领域逻辑，不含任何 OpenCode API
-│   ├── types.ts    Ticket / Input / 状态
-│   ├── tickets.ts  状态迁移、去重指纹、恢复说明、没汇报就停 / 停住了 / Watchdog 上报的判定
-│   ├── effects.ts  投递队列的退避与到期选择、投递 id
-│   ├── routing.ts  谁是 Router：切换规则、汇报投给谁、交接说明
-│   ├── watchdog.ts Watchdog 的信号、冷却、投给它的摘要
-│   ├── source.ts   Trigger 模型、按来源/发件人准入、payload 解析、投给 Router 的事件正文
-│   └── spill.ts    截断
-├── host/           唯一接触 OpenCode API 的一层
-│   ├── store.ts    工单 / 队列 / 回执 / 事件原文 / 暂停状态
-│   ├── sessions.ts 建会话、唤醒、静默注入
-│   ├── router.ts   固定 id 的 Router 会话
-│   ├── queue.ts    持久队列的排空循环
-│   ├── recover.ts  重启恢复
-│   ├── trigger.ts  事件准入：去重 → 准入 → 存原文 → 投递
-│   ├── watch.ts    worker 空闲处理（没汇报就停）
-│   ├── activity.ts 会话状态监听（中断/模型失败后停住）、worker 轨迹摘要
-│   ├── watchdog.ts Watchdog 会话：定时收集信号、有新的才叫醒
-│   ├── server.ts   本地 HTTP：/trigger、/、/api/board、/health
-│   └── models.ts   `provider/model` 解析
-├── prompts.ts      Router、worker、Watchdog 的提示词
-└── index.ts        注册 agent、12 个工具与 `/super-router` 命令
+├── core/           Pure domain logic, no OpenCode API at all
+│   ├── types.ts    Ticket / Input / status
+│   ├── tickets.ts  State transitions, dedup fingerprint, recovery note, decisions for stopped-without-report / stalled / Watchdog escalation
+│   ├── effects.ts  Delivery queue backoff and due selection, delivery id
+│   ├── routing.ts  Who is the Router: switch rules, whom reports go to, handover note
+│   ├── watchdog.ts Watchdog signals, cooldown, the summary delivered to it
+│   ├── source.ts   Trigger model, admission by source/sender, payload parsing, event body delivered to the Router
+│   └── spill.ts    Truncation
+├── host/           The only layer that touches the OpenCode API
+│   ├── store.ts    Tickets / queue / receipts / original event text / pause state
+│   ├── sessions.ts Create sessions, wake, silent injection
+│   ├── router.ts   Router session with a fixed id
+│   ├── queue.ts    Drain loop of the persistent queue
+│   ├── recover.ts  Restart recovery
+│   ├── trigger.ts  Event admission: dedup → admit → store original text → deliver
+│   ├── watch.ts    Worker idle handling (stopped without reporting)
+│   ├── activity.ts Session status listener (stopped after interruption/model failure), worker trace summary
+│   ├── watchdog.ts Watchdog session: collect signals on a timer, wake only when there are new ones
+│   ├── server.ts   Local HTTP: /trigger, /, /api/board, /health
+│   └── models.ts   `provider/model` parsing
+├── prompts.ts      Prompts for the Router, workers and Watchdog
+└── index.ts        Registers the agents, the 12 tools and the `/super-router` command
 ```
 
-`core/` 不 import `host/`，也不做 I/O。以后要换宿主，切这一刀。
+`core/` does not import `host/` and does no I/O. To switch to another host later, this is where to cut.
 
-## 怎么验
+## How to verify
 
 ```sh
 pnpm typecheck
 pnpm test
 ```
 
-**已验证的和未验证的分开写在 [docs/api-notes.md](./docs/api-notes.md)**，别把它当成都跑通了。
-端到端那条链（派单→worker 跑→汇报→Router 醒）在真实模型上跑通过一次（2026-12-09，见 [BACKLOG.md](./BACKLOG.md)），
-但那是这次改动之前的代码。仍未在真实宿主上验证的：`tell` 用 `steer` 的投递时机、空闲钩子（没汇报就停）、
-状态监听与 Watchdog（`ctx.event.subscribe`、`session.context`）、
-队列的退避/暂停路径、`create({model})` 是否真钉住 worker 的模型。
+**What is verified and what is not are written down separately in [docs/api-notes.md](./docs/api-notes.md).** Do not take it all as working.
+The end-to-end chain (dispatch → worker runs → report → Router wakes) ran through once on a real model (2026-12-09, see [BACKLOG.md](./BACKLOG.md)),
+but that was the code before this change. Still not verified on a real host: the delivery timing of `tell` using `steer`, the idle hook (stopped without reporting),
+the status listener and the Watchdog (`ctx.event.subscribe`, `session.context`),
+the backoff/pause paths of the queue, and whether `create({model})` really pins the worker's model.
