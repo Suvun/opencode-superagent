@@ -1237,6 +1237,7 @@ async function startGlobal(ctx: Ctx, config: Config, runtime: Runtime): Promise<
               accepted: r.accepted,
               reason: r.reason,
             })),
+            router: (await getRouterRecord(ctx.storage))?.current || null,
           }
         },
         ticket: async (id) => {

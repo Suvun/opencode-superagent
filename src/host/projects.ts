@@ -6,7 +6,7 @@
  */
 import { statSync } from "node:fs"
 import { homedir } from "node:os"
-import { basename, isAbsolute, resolve } from "node:path"
+import { basename, dirname, isAbsolute, resolve } from "node:path"
 
 import type { KV } from "./store.js"
 
@@ -26,9 +26,19 @@ const keyOf = (directory: string): string => PREFIX + encodeURIComponent(directo
  * 其中包括用户主目录（在那里随手开的对话）：把 worker 派到整个主目录里不是项目，不登记。
  * Router 住的家目录也不算。
  */
-export function isProjectDirectory(directory: string, home: string, user = homedir()): boolean {
+export function isProjectDirectory(
+  directory: string,
+  home: string,
+  user = homedir(),
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   const dir = resolve(directory)
-  return dir !== "/" && dir !== resolve(user) && dir !== resolve(home)
+  // 根目录：POSIX 的 /，Windows 每个盘的 C:\ 都是。
+  if (dirname(dir) === dir) return false
+  // Windows 的路径不分大小写：c:\users\me 和 C:\Users\me 是同一个目录。
+  const same = (a: string, b: string): boolean =>
+    platform === "win32" ? a.toLowerCase() === resolve(b).toLowerCase() : a === resolve(b)
+  return !same(dir, user) && !same(dir, home)
 }
 
 export async function rememberProject(kv: KV, directory: string, now = Date.now()): Promise<void> {

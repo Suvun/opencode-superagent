@@ -60,4 +60,12 @@ describe("登记项目", () => {
     expect(isProjectDirectory(home, home, "/Users/me")).toBe(false)
     expect(isProjectDirectory("/Users/me/project/app", home, "/Users/me")).toBe(true)
   })
+
+  it("Windows 上路径不分大小写：主目录换个大小写写法也认得", () => {
+    const home = "/Users/Me/.local/share/opencode-superagent"
+    expect(isProjectDirectory("/users/me", home, "/Users/Me", "win32")).toBe(false)
+    expect(isProjectDirectory("/users/me/.LOCAL/share/opencode-superagent", home, "/Users/Me", "win32")).toBe(false)
+    // 别的平台照常区分大小写。
+    expect(isProjectDirectory("/users/me", home, "/Users/Me", "linux")).toBe(true)
+  })
 })

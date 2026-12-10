@@ -30,8 +30,9 @@ const dirArgs = process.argv.slice(2).filter((arg) => arg !== "--")
 const globalDir = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "opencode")
 const targets = dirArgs.length > 0 ? dirArgs.map((dir) => resolve(dir)) : [globalDir]
 
+// Windows 上 npx / pnpm 是 .cmd 包装脚本，不经 shell 直接起会报找不到命令。
 const run = (command, args) => {
-  execFileSync(command, args, { cwd: root, stdio: "inherit" })
+  execFileSync(command, args, { cwd: root, stdio: "inherit", shell: process.platform === "win32" })
 }
 
 // 1. 先构建面板产物，再打包：tarball 里必须带上 dist/gui-experimental.cjs。
@@ -53,7 +54,8 @@ const tarball = `opencode-superagent-${version}-${stamp}.tgz`
 renameSync(join(root, packed), join(root, tarball))
 
 // 3. `file:` 只认绝对路径，相对路径会让插件加载失败（实测）。
-const target = `file:${join(root, tarball)}`
+//    Windows 上一律写成正斜杠（file:C:/...）：反斜杠在包源字符串里不保证被当成路径分隔符。
+const target = `file:${join(root, tarball).replaceAll("\\", "/")}`
 
 /** 配置里的一项是不是本插件（字符串或 { package } 两种写法）。 */
 const isOurs = (entry) => {

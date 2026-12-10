@@ -29,6 +29,8 @@ export interface BoardData {
   readonly tickets: readonly BoardTicket[]
   readonly queue: { readonly pending: number; readonly dead: number }
   readonly receipts: readonly BoardReceipt[]
+  /** 现在的 Router 会话 id：桌面端的「⚡ Router」按钮靠它打开会话。还没建好时为 null。 */
+  readonly router?: string | null
 }
 
 /** 投给某个会话的一条排队消息（含死信），详情页用来解释「为什么没送到」。 */

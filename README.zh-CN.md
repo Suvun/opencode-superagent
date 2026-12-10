@@ -36,7 +36,12 @@ Router 会话里就没有调度工具。也不要在项目的 `opencode.json` �
 全局只有一个 Router，像 dsh-world 的「家会话」：它住在固定的家目录里（默认 `~/.local/share/opencode-superagent`，
 可以用 `home` 选项改），不属于任何项目。你所有项目的事都跟它说，它把 worker 派到对应的项目里干活。
 
-1. 打开家目录（OpenCode 里打开 `~/.local/share/opencode-superagent`），里面有一个标题为 **⚡ Super Router** 的会话，点进去说话。
+1. 在任何项目里都能找到它（桌面端，按「包」安装时）：
+   - 点标题栏的 **⚡ Router** 按钮，或按 `Cmd+Alt+R`（可在 设置 › 快捷键 里改），直接打开 Router 会话；
+     有要人看的单时按钮上会带数字。
+   - 在任意会话的输入框里敲 `/router 在 my_note 里整理笔记`：这句话直接交给 Router，然后切到 Router 看回复。
+   - 也可以在 OpenCode 里打开家目录 `~/.local/share/opencode-superagent`，标题为 **⚡ Super Router** 的会话就是它。
+
    第一次启动时插件自动建它（id 由家目录哈希派生）。想换一个：在任意会话里敲 `/super-router new` 新建，
    或者自己开一个会话敲 `/super-router here` 把它设为 Router。详见下面「Router 可以新建和更换」。
    它被挪进了别的项目的话，插件启动时会挪回家目录。

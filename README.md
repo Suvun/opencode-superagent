@@ -36,7 +36,12 @@ a plugin with the same name in the project config wins, so that project would ru
 There is one Router for everything, like dsh-world's "home session": it lives in a fixed home directory (default `~/.local/share/opencode-superagent`,
 configurable with the `home` option) that is not any project. You tell it about work in all your projects, and it dispatches workers into the right one.
 
-1. Open the home directory in OpenCode (`~/.local/share/opencode-superagent`). It has a session titled **⚡ Super Router**; open it and talk.
+1. You can reach it from any project (desktop app, when installed as a package):
+   - Click **⚡ Router** in the title bar, or press `Cmd+Alt+R` (change it in Settings › Shortcuts), to open the Router session;
+     the button shows a count when tickets need a person.
+   - In any session's composer, type `/router do X in my_note`: the text goes straight to the Router, then the Router opens so you can read the reply.
+   - Or open the home directory `~/.local/share/opencode-superagent` in OpenCode; the session titled **⚡ Super Router** is the Router.
+
    The plugin creates it on first start (its id is derived from a hash of the home directory). To use a different one: type `/super-router new` in any session,
    or open a session yourself and type `/super-router here` to make it the Router. See "Routers can be created and replaced" below.
    If it gets moved into some project, the plugin moves it back home on start.

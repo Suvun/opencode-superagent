@@ -5,10 +5,11 @@
  * 宿主通过包里的 `./gui-experimental` 导出加载。数据仍然走本地 HTTP（服务端插件起的那个），
  * 因为 GUI 运行在桌面窗口里，拿不到服务端插件的存储。
  */
-import { Panel, Plugin, type PanelTab } from "@opencode/plugin/gui"
+import { Command, Panel, Plugin, TitlebarItem, type PanelTab } from "@opencode/plugin/gui"
 import { createResource, createSignal, For, onCleanup, onMount, Show } from "solid-js"
 
 import { DEFAULT_PORT } from "./core/port.js"
+import { routerEntry, routerLabel } from "./gui-router.js"
 import { markWorkersViewed, type ViewClient } from "./gui-viewed.js"
 
 /** 全局只有一个调度服务，端口和服务端取自同一个常量（`src/core/port.ts`）。 */
@@ -33,6 +34,8 @@ interface BoardReceipt {
 }
 
 interface BoardData {
+  /** 现在的 Router 会话 id。 */
+  router?: string | null
   paused: boolean
   tickets: BoardTicket[]
   queue: { pending: number; dead: number }
@@ -328,6 +331,51 @@ export default Plugin.define({
     return () => controller.abort()
   },
   setup(ctx) {
+    // Router 住在家目录，桌面端按项目列会话：不给个入口，在别的项目里就找不到它。
+    const entry = routerEntry({
+      board: () => getJSON<BoardData>("/api/board", BASE_URL),
+      openTab: (id) => {
+        const server = ctx.sessions.current()?.server.id ?? ctx.servers.list()[0]
+        if (server) ctx.tabs.open({ server, id }, { focus: true })
+      },
+      prompt: (sessionID, text) => ctx.client.session.prompt({ sessionID: sessionID as never, text }),
+      toast: (title, description, error) =>
+        void ctx.toast.show({ title, ...(description ? { description } : {}), ...(error ? { variant: "error" as const } : {}) }),
+    })
+
+    // 标题栏按钮：一直在，有要人看的单就带上数。
+    const [attention, setAttention] = createSignal(0)
+    const poll = async (): Promise<void> => {
+      try {
+        const board = await getJSON<BoardData>("/api/board", BASE_URL)
+        setAttention(board.tickets.filter((t) => t.needsPerson).length)
+      } catch {
+        // 后台没起来：按钮照样在，点了会提示。
+      }
+    }
+    void poll()
+    const timer = setInterval(() => void poll(), 5_000)
+    onCleanup(() => clearInterval(timer))
+
+    ctx.add(TitlebarItem, () => ({
+      id: "router",
+      label: routerLabel(attention()),
+      title: "打开 Super Router（全局调度）",
+      icon: "comment" as const,
+      run: () => void entry.open(),
+    }))
+
+    // 命令面板、快捷键和输入框里的 /router：`/router 在 my_note 里整理笔记` 直接交给 Router。
+    ctx.add(Command, {
+      id: "router",
+      title: "打开 Super Router",
+      description: "全局调度：派单、看进度都在这里。/router 后面跟话就直接交给它",
+      keywords: "superagent router 派单 调度",
+      bind: "mod+alt+r",
+      slash: { name: "router", arguments: true },
+      run: (input) => entry.send(input),
+    })
+
     ctx.add(Panel, {
       id: "board",
       region: "side",
