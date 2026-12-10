@@ -104,7 +104,9 @@ function isReceipt(value: unknown): value is TriggerReceipt {
 }
 
 export async function hasReceipt(kv: KV, key: string): Promise<boolean> {
-  return (await kv.get(receiptKey(key))) !== undefined
+  // 不假设「不存在」一定返回 undefined（其它读取点都走类型守卫），
+  // 否则后端返回 null 时所有事件会被判成 duplicate，入口静默失效。
+  return isReceipt(await kv.get(receiptKey(key)))
 }
 
 export async function removeReceipt(kv: KV, key: string): Promise<void> {

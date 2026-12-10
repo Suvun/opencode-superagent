@@ -95,6 +95,9 @@ curl -s localhost:7419/api/board
 字段只有 `body` 必填。`id` 缺省时按来源 + 正文指纹生成，`thread` 缺省等于 `id`，
 `source` 取值 `http`/`github`/`im`/`manual`，`hint` 取 `request`（来源确认是请求）或 `noise`（已知噪音）。
 
+尺寸上限写在解析层，不靠 HTTP 层兜：正文 4096 字符（超了直接拒，不截断——截一半的请求会让人
+以为收到了完整内容），`title` 60、`id`/`thread`/`from` 各 200。
+
 准入是两级：程序层先挡空内容、`hint: "noise"`、短于 8 字的内容；**拿不准的一律放行交给模型**——
 反过来只放明确请求会漏掉真正的活。同一条事件（同 source + 同 id）只处理一次，回执保留 7 天。
 
@@ -106,6 +109,15 @@ curl -s localhost:7419/api/board
 
 **安全边界**：默认只绑 `127.0.0.1`，没有鉴权。不要直接暴露到公网；要接 GitHub webhook 就让
 `gh webhook forward` 或内网反向代理转发过来。
+
+绑回环挡得住外部网络，**挡不住你自己浏览器里的网页**。所以 `/trigger` 还有两道闸：
+
+- 只收 `content-type: application/json`，其它一律 415。`text/plain` 是浏览器的 CORS 简单请求，
+  不发预检，任意网页都能拿它往本机回环发 POST；一旦写得进来，就是一次「Router 判断 + 派单」，
+  而 worker 是 `shell/edit/execute` 全放开的会话——等于一次网页访问换来本机命令执行。
+  要求 JSON 之后这类请求会触发预检，而本服务不回任何 CORS 头，浏览器就发不出去。
+- 校验 `Host` 是回环名（`127.0.0.1`/`localhost`/`::1`）或显式绑定的地址，且端口一致，否则 403。
+  这条挡 DNS rebinding：攻击者把域名解析到 `127.0.0.1`，但请求里的 `Host` 仍是攻击者域名。
 
 ## 几个不只是接线的地方
 

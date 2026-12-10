@@ -26,7 +26,10 @@ export type Triage = { readonly accept: true; readonly reason: string } | { read
 
 /** 去重键：同一来源的同一条事件。 */
 export function triggerKey(trigger: Pick<Trigger, "source" | "id">): string {
-  return `${trigger.source}\u0000${trigger.id}`
+  // 这个键会直接当成持久化的键名和 effect id 用，所以必须是路径安全的可打印串。
+  // 用 NUL 当分隔符时，落到文件后端会被 Node 拒绝（路径不能含 NUL）。
+  // encodeURIComponent 会把 id 里出现的 "|" 转义成 %7C，分隔符不会和内容撞。
+  return `${encodeURIComponent(trigger.source)}|${encodeURIComponent(trigger.id)}`
 }
 
 /**
@@ -64,6 +67,15 @@ function fingerprint(text: string): string {
 
 const SOURCES: ReadonlyArray<TriggerSource> = ["http", "github", "im", "manual"]
 
+/** 事件正文上限。HTTP 层允许 64KB，但正文要进模型上下文，必须在这里收紧。 */
+export const MAX_BODY_CHARS = 4_096
+
+/** 其余字段的长度上限：它们会进存储键、回执和提示词。 */
+const MAX_FIELD_CHARS = 200
+
+const clamp = (text: string, max: number = MAX_FIELD_CHARS): string =>
+  text.length > max ? text.slice(0, max) : text
+
 export type ParsedTrigger = { readonly ok: true; readonly trigger: Trigger } | { readonly ok: false; readonly error: string }
 
 /**
@@ -78,17 +90,24 @@ export function parseTrigger(payload: unknown, now: number): ParsedTrigger {
 
   const body = typeof raw.body === "string" ? raw.body.trim() : ""
   if (!body) return { ok: false, error: "缺少 body" }
+  // 超长不当成可截断的正文：截一半的请求会让人以为收到了完整内容。
+  if (body.length > MAX_BODY_CHARS) {
+    return { ok: false, error: `body 超过 ${MAX_BODY_CHARS} 字符` }
+  }
 
   const source = SOURCES.includes(raw.source as TriggerSource) ? (raw.source as TriggerSource) : "http"
-  const id =
-    typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : `${source}:${fingerprint(body)}`
-  const threadKey =
-    typeof raw.thread === "string" && raw.thread.trim() ? raw.thread.trim() : id
-  const title =
-    typeof raw.title === "string" && raw.title.trim()
-      ? raw.title.trim()
-      : body.split("\n")[0]!.slice(0, 60)
-  const from = typeof raw.from === "string" && raw.from.trim() ? raw.from.trim() : undefined
+  const id = clamp(
+    typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : `${source}:${fingerprint(body)}`,
+  )
+  const threadKey = clamp(
+    typeof raw.thread === "string" && raw.thread.trim() ? raw.thread.trim() : id,
+  )
+  const title = clamp(
+    typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : body.split("\n")[0]!,
+    60,
+  )
+  const from =
+    typeof raw.from === "string" && raw.from.trim() ? clamp(raw.from.trim()) : undefined
   const hint = raw.hint === "request" || raw.hint === "noise" ? raw.hint : undefined
 
   return {

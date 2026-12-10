@@ -54,6 +54,37 @@ function describeError(error: unknown): string {
   return String(error)
 }
 
+/** `/trigger` 只收真 JSON。这条不只是规范问题：`text/plain` 是浏览器的 CORS
+ *  简单请求，不发预检，所以任意网页都能往本机回环 POST 一条事件。 */
+function isJsonContentType(header: string | undefined): boolean {
+  if (!header) return false
+  return header.split(";")[0]!.trim().toLowerCase() === "application/json"
+}
+
+const LOOPBACK_NAMES = new Set(["127.0.0.1", "localhost", "::1"])
+
+/**
+ * Host 头校验，挡 DNS rebinding：攻击者把域名解析到 127.0.0.1，
+ * 请求打进来时 Host 仍是攻击者域名，这里就会拒。
+ *
+ * 绑在回环上时只认回环名；显式绑到 0.0.0.0 / 局域网地址时，本来就是有意对外开放的，
+ * 只校验端口。
+ */
+function isTrustedHost(header: string | undefined, boundHost: string, boundPort: number): boolean {
+  if (!header) return false
+  let parsed: URL
+  try {
+    parsed = new URL(`http://${header}`)
+  } catch {
+    return false
+  }
+  const port = parsed.port ? Number(parsed.port) : 80
+  if (port !== boundPort) return false
+  if (boundHost === "0.0.0.0" || boundHost === "::") return true
+  if (!LOOPBACK_NAMES.has(boundHost)) return true
+  return LOOPBACK_NAMES.has(parsed.hostname)
+}
+
 /** JSON 对象（不含数组和 null）。 */
 function isJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -147,10 +178,17 @@ function sendHtml(res: ServerResponse, html: string): void {
   res.end(html)
 }
 
+interface Bound {
+  readonly host: string
+  /** 实际监听的端口。传 0 时由系统分配，只有监听后才知道。 */
+  readonly port: number
+}
+
 async function handleRequest(
   req: IncomingMessage,
   res: ServerResponse,
   options: ServerOptions,
+  bound: Bound,
 ): Promise<void> {
   const url = new URL(req.url ?? "/", "http://localhost")
   const method = req.method ?? "GET"
@@ -176,6 +214,21 @@ async function handleRequest(
   }
 
   if (method === "POST" && url.pathname === "/trigger") {
+    if (!isJsonContentType(req.headers["content-type"])) {
+      // 不读 body，直接拒并断连：浏览器简单请求在这里就过不去。
+      sendJson(res, 415, { error: "expected application/json" }, { connection: "close" }, () => {
+        res.destroy()
+      })
+      return
+    }
+
+    if (!isTrustedHost(req.headers.host, bound.host, bound.port)) {
+      sendJson(res, 403, { error: "untrusted host" }, { connection: "close" }, () => {
+        res.destroy()
+      })
+      return
+    }
+
     const body = await readBody(req, BODY_LIMIT)
     if (!body.ok) {
       // 413 发完立即断开，不继续读剩余请求体。
@@ -215,8 +268,11 @@ export function startServer(options: ServerOptions): Promise<StartedServer> {
   const host = options.host ?? "127.0.0.1"
   const port = options.port
 
+  // 端口传 0 时由系统分配，请求进来时 onListening 已经把它填好了。
+  const bound: { host: string; port: number } = { host, port: options.port }
+
   const server = createServer((req, res) => {
-    handleRequest(req, res, options).catch((error: unknown) => {
+    handleRequest(req, res, options, bound).catch((error: unknown) => {
       // 兜底：例如客户端中途断开导致读 body 失败。能回就回 500，不能回就断开。
       if (res.headersSent || res.destroyed || res.writableEnded) {
         res.destroy()
@@ -243,6 +299,7 @@ export function startServer(options: ServerOptions): Promise<StartedServer> {
       const address = server.address()
       const actualPort =
         typeof address === "object" && address !== null ? address.port : port
+      bound.port = actualPort
       // IPv6 字面量放进 URL 需要方括号。
       const displayHost = host.includes(":") ? `[${host}]` : host
 

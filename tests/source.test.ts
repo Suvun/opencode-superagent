@@ -1,5 +1,12 @@
 import { beforeEach, describe, expect, it } from "vitest"
-import { formatTrigger, triage, triggerKey, type Trigger } from "../src/core/source.js"
+import {
+  MAX_BODY_CHARS,
+  formatTrigger,
+  parseTrigger,
+  triage,
+  triggerKey,
+  type Trigger,
+} from "../src/core/source.js"
 import type { TriggerReceipt } from "../src/host/store.js"
 import { listReceipts, saveReceipt } from "../src/host/store.js"
 import type { Ctx } from "../src/host/sessions.js"
@@ -201,5 +208,100 @@ describe("投递失败时的回滚", () => {
     storage.set = originalSet
     const retry = await intake(ctx, trigger(), ROUTER)
     expect(retry.status).toBe("accepted")
+  })
+})
+
+describe("parseTrigger 的边界", () => {
+  it("缺 body 或 body 全空白都拒绝", () => {
+    expect(parseTrigger({}, 1)).toEqual({ ok: false, error: "缺少 body" })
+    expect(parseTrigger({ body: "   " }, 1)).toEqual({ ok: false, error: "缺少 body" })
+  })
+
+  it("不是对象（数组、null、字符串）都拒绝", () => {
+    for (const payload of [[], null, "x", 3]) {
+      expect(parseTrigger(payload, 1).ok).toBe(false)
+    }
+  })
+
+  it("超过正文上限直接拒绝，不截断", () => {
+    const long = "好".repeat(MAX_BODY_CHARS + 1)
+    const result = parseTrigger({ body: long }, 1)
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error).toContain(String(MAX_BODY_CHARS))
+  })
+
+  it("刚好等于上限的正文可以进来", () => {
+    const exactly = "好".repeat(MAX_BODY_CHARS)
+    expect(parseTrigger({ body: exactly }, 1).ok).toBe(true)
+  })
+
+  it("超长的 id / thread / title / from 会被截断，不会把存储键撑坏", () => {
+    const result = parseTrigger(
+      { body: "一条够长的事件正文", id: "i".repeat(500), thread: "t".repeat(500), title: "x".repeat(500), from: "f".repeat(500) },
+      1,
+    )
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.trigger.id.length).toBe(200)
+    expect(result.trigger.threadKey.length).toBe(200)
+    expect(result.trigger.title.length).toBe(60)
+    expect(result.trigger.from?.length).toBe(200)
+  })
+
+  it("标题缺省时取正文首行并同样截断", () => {
+    const result = parseTrigger({ body: "y".repeat(300) }, 1)
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.trigger.title.length).toBe(60)
+  })
+
+  it("缺 id 时按来源 + 正文指纹生成，同正文得到同一个 id", () => {
+    const a = parseTrigger({ body: "同一条正文内容" }, 1)
+    const b = parseTrigger({ body: "同一条正文内容" }, 2)
+    expect(a.ok && b.ok).toBe(true)
+    if (!a.ok || !b.ok) return
+    expect(a.trigger.id).toBe(b.trigger.id)
+    expect(a.trigger.threadKey).toBe(a.trigger.id)
+  })
+})
+
+describe("去重键是路径安全的", () => {
+  it("不含 NUL、不含斜杠，分隔符不会被内容撞到", () => {
+    const key = triggerKey({ source: "http", id: "a/b\u0000c|d" })
+    expect(key).not.toContain("\u0000")
+    expect(key).not.toContain("/")
+    // 内容里的 | 被转义，所以分隔符只有一个。
+    expect(key.split("|")).toHaveLength(2)
+  })
+})
+
+describe("被过滤的事件也会清理旧回执", () => {
+  it("只发 filtered 事件时，7 天前的回执也会被删掉", async () => {
+    const kv: Record<string, unknown> = {}
+    const ctx = fakeCtx(kv)
+    const DAY = 24 * 60 * 60 * 1000
+
+    // 一条 8 天前的旧回执（来源无关，直接写进去模拟历史遗留）。
+    await saveReceipt(ctx.storage, {
+      key: "http|old",
+      title: "旧事件",
+      source: "http",
+      threadKey: "old",
+      at: NOW - 8 * DAY,
+      accepted: false,
+      reason: "来源标记为噪音",
+    })
+
+    // 一条全新、必定被过滤的事件。
+    const result = await intake(
+      ctx,
+      trigger({ id: "noise-1", hint: "noise", at: NOW }),
+      ROUTER,
+    )
+    expect(result.status).toBe("filtered")
+
+    const keys = (await listReceipts(ctx.storage)).map((r) => r.key)
+    expect(keys).not.toContain("http|old")
+    expect(keys).toContain("github|noise-1")
   })
 })

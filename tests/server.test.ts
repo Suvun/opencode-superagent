@@ -1,3 +1,5 @@
+import { request } from "node:http"
+
 import { afterEach, describe, expect, it } from "vitest"
 
 import {
@@ -160,5 +162,90 @@ describe("HTTP 服务", () => {
     await server.close()
     await expect(server.close()).resolves.toBeUndefined()
     await expect(fetch(`${url}/health`)).rejects.toThrow()
+  })
+})
+
+/** 需要自己控制 Host / content-type 时，fetch 不让改，只能走底层 request。 */
+function rawPost(
+  url: string,
+  headers: Record<string, string>,
+  body: string,
+): Promise<{ status: number; text: string }> {
+  const target = new URL(url)
+  return new Promise((resolve, reject) => {
+    const req = request(
+      { hostname: target.hostname, port: target.port, path: target.pathname, method: "POST", headers },
+      (res) => {
+        let text = ""
+        res.setEncoding("utf8")
+        res.on("data", (chunk) => {
+          text += chunk
+        })
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, text }))
+      },
+    )
+    req.on("error", reject)
+    req.end(body)
+  })
+}
+
+describe("跨站请求的防线", () => {
+  it("text/plain 的简单请求被 415 挡住（浏览器的 CORS 简单请求过不去）", async () => {
+    const server = await boot()
+    const res = await rawPost(
+      `${server.url}/trigger`,
+      { "content-type": "text/plain", host: new URL(server.url).host },
+      JSON.stringify({ body: "一条够长的事件正文" }),
+    )
+    expect(res.status).toBe(415)
+    expect(res.text).toContain("expected application/json")
+  })
+
+  it("没有 content-type 也拒", async () => {
+    const server = await boot()
+    const res = await rawPost(`${server.url}/trigger`, { host: new URL(server.url).host }, "{}")
+    expect(res.status).toBe(415)
+  })
+
+  it("带 charset 的 application/json 照收", async () => {
+    const server = await boot()
+    const res = await rawPost(
+      `${server.url}/trigger`,
+      { "content-type": "application/json; charset=utf-8", host: new URL(server.url).host },
+      JSON.stringify({ body: "一条够长的事件正文" }),
+    )
+    expect(res.status).toBe(200)
+  })
+
+  it("Host 不是本机名时 403（挡 DNS rebinding）", async () => {
+    const server = await boot()
+    const res = await rawPost(
+      `${server.url}/trigger`,
+      { "content-type": "application/json", host: "evil.example.com" },
+      JSON.stringify({ body: "一条够长的事件正文" }),
+    )
+    expect(res.status).toBe(403)
+    expect(res.text).toContain("untrusted host")
+  })
+
+  it("Host 端口对不上也 403", async () => {
+    const server = await boot()
+    const res = await rawPost(
+      `${server.url}/trigger`,
+      { "content-type": "application/json", host: "127.0.0.1:1" },
+      JSON.stringify({ body: "一条够长的事件正文" }),
+    )
+    expect(res.status).toBe(403)
+  })
+
+  it("localhost 这种等价写法放行", async () => {
+    const server = await boot()
+    const port = new URL(server.url).port
+    const res = await rawPost(
+      `${server.url}/trigger`,
+      { "content-type": "application/json", host: `localhost:${port}` },
+      JSON.stringify({ body: "一条够长的事件正文" }),
+    )
+    expect(res.status).toBe(200)
   })
 })

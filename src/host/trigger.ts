@@ -15,6 +15,9 @@ export interface IntakeResult {
   readonly reason: string
 }
 
+/** 同一进程内正在处理的事件键，用来挡并发重复投递。 */
+const inFlight = new Set<string>()
+
 /** 回执保留窗口：7 天。比这更早的事件不会重复投递，也没必要占着存储。 */
 export const RECEIPT_TTL_MS = 7 * 24 * 60 * 60 * 1000
 
@@ -38,8 +41,28 @@ async function pruneQuietly(ctx: Ctx, trigger: Trigger): Promise<void> {
 export async function intake(ctx: Ctx, trigger: Trigger, routerSessionID: string): Promise<IntakeResult> {
   const key = triggerKey(trigger)
 
-  // 1. 同一条事件已经处理过：什么都不写。
+  // 0. 「先查后写」不是原子的：同一进程里两个并发请求会都查不到回执，各自投一次。
+  //    用一个在途集合挡住，跨进程的并发仍然可能出现，那是本地入口可接受的取舍
+  //    （重复投递的代价小于丢事件）。
+  if (inFlight.has(key)) return { status: "duplicate", reason: "同一条事件正在处理中" }
+  inFlight.add(key)
+
+  try {
+    return await accept(ctx, trigger, routerSessionID, key)
+  } finally {
+    inFlight.delete(key)
+  }
+}
+
+async function accept(
+  ctx: Ctx,
+  trigger: Trigger,
+  routerSessionID: string,
+  key: string,
+): Promise<IntakeResult> {
+  // 1. 同一条事件已经处理过：什么都不写，但照样顺手清理过期回执。
   if (await hasReceipt(ctx.storage, key)) {
+    await pruneQuietly(ctx, trigger)
     return { status: "duplicate", reason: "同一条事件已经处理过" }
   }
 
@@ -58,6 +81,8 @@ export async function intake(ctx: Ctx, trigger: Trigger, routerSessionID: string
   })
 
   if (!verdict.accept) {
+    // 被过滤的事件也写了回执，同样要参与清理，否则这类回执永远不删。
+    await pruneQuietly(ctx, trigger)
     return { status: "filtered", reason: verdict.reason }
   }
 
