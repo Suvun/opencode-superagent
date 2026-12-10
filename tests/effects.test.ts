@@ -12,6 +12,7 @@ import {
   newEffect,
   stats,
   type Effect,
+  effectID,
 } from "../src/core/effects.js"
 import { spill } from "../src/core/spill.js"
 
@@ -212,5 +213,14 @@ describe("spill", () => {
 
   it("limit 不为正时原样返回", () => {
     expect(spill("随便一段", 0, "hint")).toEqual({ text: "随便一段", spilled: false })
+  })
+})
+
+describe("effectID", () => {
+  it("同一毫秒、同一张工单连着起两个 id 也不相同", () => {
+    const a = effectID("report", "T-1", 1_700_000_000_000)
+    const b = effectID("report", "T-1", 1_700_000_000_000)
+    expect(a).not.toBe(b)
+    expect(a.startsWith("report-T-1-1700000000000-")).toBe(true)
   })
 })

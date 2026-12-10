@@ -1,6 +1,0 @@
-{
-  "$schema": "https://opencode.ai/config.json",
-  "plugins": [
-    "file:/Users/rio/project/me/opencode-superagent/opencode-superagent-0.0.1.tgz"
-  ]
-}

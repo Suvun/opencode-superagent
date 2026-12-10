@@ -12,6 +12,8 @@ export interface BoardTicket {
   readonly state: string
   readonly updatedAt: number
   readonly needsPerson: boolean
+  /** 投机工单：没人要求，按规则提前在做。 */
+  readonly speculative: boolean
 }
 
 export interface BoardReceipt {
@@ -20,6 +22,8 @@ export interface BoardReceipt {
   readonly source: string
   readonly accepted: boolean
   readonly reason: string
+  /** 观察模式下 Router 想对这条事件投机：什么时候、为什么。没有就是 null。 */
+  readonly wouldSpeculate: { readonly at: number; readonly reason: string } | null
 }
 
 export interface BoardData {
@@ -231,6 +235,16 @@ async function handleRequest(
   const url = new URL(req.url ?? "/", "http://localhost")
   const method = req.method ?? "GET"
 
+  // Host 校验放在所有路由之前，不只是 /trigger。DNS rebinding 之后攻击者的页面和本服务同源，
+  // 读接口不需要任何 CORS 头就能拿到响应——工单的请求原文、汇报全文、插话记录都在里面。
+  // 不读 body，回完就断连。
+  if (!isTrustedHost(req.headers.host, bound.host, bound.port)) {
+    sendJson(res, 403, { error: "untrusted host" }, { connection: "close" }, () => {
+      res.destroy()
+    })
+    return
+  }
+
   if (method === "GET" && url.pathname === "/") {
     sendHtml(res, PANEL_HTML)
     return
@@ -292,13 +306,6 @@ async function handleRequest(
     if (!isJsonContentType(req.headers["content-type"])) {
       // 不读 body，直接拒并断连：浏览器简单请求在这里就过不去。
       sendJson(res, 415, { error: "expected application/json" }, { connection: "close" }, () => {
-        res.destroy()
-      })
-      return
-    }
-
-    if (!isTrustedHost(req.headers.host, bound.host, bound.port)) {
-      sendJson(res, 403, { error: "untrusted host" }, { connection: "close" }, () => {
         res.destroy()
       })
       return
@@ -448,6 +455,7 @@ const PANEL_HTML = `<!doctype html>
   .state-done { color: #3fb950; }
   .state-failed { color: #f85149; }
   .state-stopped { color: #8b949e; }
+  .state-dropped { color: #6e7681; }
   .state-unknown { color: #c9d1d9; }
   .needs-person td { font-weight: 600; }
   .needs { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 999px; background: #3d2b12; color: #f0883e; font-size: 11px; font-weight: 600; }
@@ -586,6 +594,7 @@ const PANEL_HTML = `<!doctype html>
     if (state === 'done') return 'state-done'
     if (state === 'failed') return 'state-failed'
     if (state === 'stopped') return 'state-stopped'
+    if (state === 'dropped') return 'state-dropped'
     return 'state-unknown'
   }
 
@@ -620,6 +629,7 @@ const PANEL_HTML = `<!doctype html>
 
       var titleCell = el('td', '', t.title)
       if (t.needsPerson) titleCell.appendChild(el('span', 'needs', '需要人'))
+      if (t.speculative) titleCell.appendChild(el('span', 'reason', ' 投机'))
       row.appendChild(titleCell)
 
       var stateCell = el('td')
@@ -648,6 +658,9 @@ const PANEL_HTML = `<!doctype html>
       item.appendChild(el('span', 'source', r.source))
       item.appendChild(el('span', 'title', r.title))
       item.appendChild(el('span', 'reason', r.reason))
+      if (r.wouldSpeculate && typeof r.wouldSpeculate === 'object') {
+        item.appendChild(el('span', 'source', '本会提前做：' + r.wouldSpeculate.reason))
+      }
       list.appendChild(item)
     })
   }

@@ -8,8 +8,13 @@
 import { Panel, Plugin, type PanelTab } from "@opencode/plugin/gui"
 import { createResource, createSignal, For, onCleanup, onMount, Show } from "solid-js"
 
-/** 服务端插件的默认端口。改过 `port` 的话这里要跟着改。 */
-const BASE = "http://127.0.0.1:7419"
+import { portForDirectory } from "./core/port.js"
+
+/** 服务端给每个工作区派生的端口，和 `src/core/port.ts` 是同一份实现。 */
+function baseURL(directory: string | undefined): string {
+  if (!directory) return "http://127.0.0.1:7419"
+  return `http://127.0.0.1:${portForDirectory(directory)}`
+}
 
 interface BoardTicket {
   id: string
@@ -17,6 +22,7 @@ interface BoardTicket {
   state: string
   updatedAt: number
   needsPerson: boolean
+  speculative?: boolean
 }
 
 interface BoardReceipt {
@@ -25,6 +31,7 @@ interface BoardReceipt {
   source: string
   accepted: boolean
   reason: string
+  wouldSpeculate?: { at: number; reason: string } | null
 }
 
 interface BoardData {
@@ -59,9 +66,9 @@ interface TicketDetail {
   effects: EffectView[]
 }
 
-async function getJSON<T>(path: string): Promise<T> {
+async function getJSON<T>(path: string, base: string): Promise<T> {
   // Node 的 fetch 类型里没有 cache 选项，缓存头由服务端 no-store 保证。
-  const res = await fetch(BASE + path)
+  const res = await fetch(base + path)
   if (!res.ok) throw new Error("HTTP " + res.status)
   return (await res.json()) as T
 }
@@ -83,6 +90,7 @@ const stateColor: Record<string, string> = {
   done: "#3fb950",
   failed: "#f85149",
   stopped: "#8b949e",
+  dropped: "#6e7681",
 }
 
 const card = {
@@ -132,10 +140,10 @@ function EffectList(props: { effects: EffectView[]; empty: string }) {
   )
 }
 
-function TicketDetailView(props: { id: string; onBack: () => void }) {
+function TicketDetailView(props: { id: string; base: string; onBack: () => void }) {
   const [detail, { refetch }] = createResource(
     () => props.id,
-    (id) => getJSON<TicketDetail>("/api/ticket/" + encodeURIComponent(id)),
+    (id) => getJSON<TicketDetail>("/api/ticket/" + encodeURIComponent(id), props.base),
   )
 
   onMount(() => {
@@ -211,10 +219,13 @@ function TicketDetailView(props: { id: string; onBack: () => void }) {
   )
 }
 
-function Board() {
+function Board(props: { directory?: string }) {
+  const base = () => baseURL(props.directory)
   const [selected, setSelected] = createSignal<string | null>(null)
-  const [board, { refetch }] = createResource(() => getJSON<BoardData>("/api/board"))
-  const [dead, { refetch: refetchDead }] = createResource(() => getJSON<{ dead: EffectView[] }>("/api/dead"))
+  const [board, { refetch }] = createResource(() => getJSON<BoardData>("/api/board", base()))
+  const [dead, { refetch: refetchDead }] = createResource(() =>
+    getJSON<{ dead: EffectView[] }>("/api/dead", base()),
+  )
   const [showDead, setShowDead] = createSignal(false)
 
   onMount(() => {
@@ -228,7 +239,7 @@ function Board() {
   return (
     <Show
       when={!selected()}
-      fallback={<TicketDetailView id={selected()!} onBack={() => setSelected(null)} />}
+      fallback={<TicketDetailView id={selected()!} base={base()} onBack={() => setSelected(null)} />}
     >
       <div>
         <Show when={board()} fallback={<div style={muted}>{board.error ? "读不到面板数据（服务没起？）" : "加载中…"}</div>}>
@@ -264,6 +275,9 @@ function Board() {
                         <Show when={ticket.needsPerson}>
                           <span style={{ color: "#f0883e", "font-size": "11px" }}>需要人</span>
                         </Show>
+                        <Show when={ticket.speculative}>
+                          <span style={{ ...muted, "font-size": "11px" }}>投机</span>
+                        </Show>
                       </div>
                       <div style={{ display: "flex", gap: "8px", "margin-top": "2px" }}>
                         <StateBadge state={ticket.state} />
@@ -288,6 +302,9 @@ function Board() {
                         <span>{receipt.title}</span>
                       </div>
                       <div style={{ ...muted, "margin-top": "2px" }}>{receipt.reason}</div>
+                      <Show when={receipt.wouldSpeculate}>
+                        <div style={{ color: "#58a6ff", "margin-top": "2px" }}>本会提前做：{receipt.wouldSpeculate?.reason}</div>
+                      </Show>
                     </div>
                   )}
                 </For>
@@ -314,7 +331,7 @@ export default Plugin.define({
       id: "board",
       region: "side",
       list: () => [tab],
-      render: () => <Board />,
+      render: (props) => <Board directory={props.session.directory} />,
     })
   },
 })

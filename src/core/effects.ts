@@ -13,6 +13,14 @@ export type EffectKind =
   /** Inject without waking. */
   | "notice"
 
+/**
+ * 目标会话正在跑的时候，这条消息什么时候送到：
+ * - `steer`：它当前这一步结束后就到，不用等整个回合跑完；
+ * - `queue`：等它空闲了才到。
+ * 会话本来就空闲时两者没有区别。
+ */
+export type EffectDelivery = "steer" | "queue"
+
 export interface Effect {
   readonly id: string
   readonly kind: EffectKind
@@ -20,6 +28,8 @@ export interface Effect {
   readonly sessionID: string
   readonly text: string
   readonly ticketID?: string
+  /** 只对 `wake` 有意义；缺省按 `queue`，旧记录里没有这个字段。 */
+  readonly delivery?: EffectDelivery
   readonly createdAt: number
   readonly attempts: number
   /** Earliest time this may run. */
@@ -44,6 +54,20 @@ export interface NewEffect {
   readonly text: string
   readonly now: number
   readonly ticketID?: string
+  readonly delivery?: EffectDelivery
+}
+
+let sequence = 0
+
+/**
+ * 给一条投递起 id。只用「前缀 + 毫秒时间戳」不够：同一毫秒里对同一张工单入队两条
+ * （比如连着两次汇报），id 相同，后一条会在存储里盖掉前一条；队列投完前一条再按 id 删，
+ * 删掉的其实是后一条——两条里丢一条，没有任何报错。所以再补一个进程内递增的序号。
+ * 重启后序号归零不要紧，时间戳已经不同了。
+ */
+export function effectID(prefix: string, scope: string, now: number): string {
+  sequence = (sequence + 1) % 1_000_000
+  return `${prefix}-${scope}-${now}-${sequence.toString(36)}`
 }
 
 export function newEffect(input: NewEffect): Effect {
@@ -53,6 +77,7 @@ export function newEffect(input: NewEffect): Effect {
     sessionID: input.sessionID,
     text: input.text,
     ...(input.ticketID ? { ticketID: input.ticketID } : {}),
+    ...(input.delivery ? { delivery: input.delivery } : {}),
     createdAt: input.now,
     attempts: 0,
     nextAt: input.now,

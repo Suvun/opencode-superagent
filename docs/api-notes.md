@@ -27,7 +27,9 @@ Session.Info = { id, projectID, cost, tokens, time, title, location }
 ```
 
 - `id` is `ses_...`. There is **no** `directory` field; location is an object.
-- `parentID` links a child session; used here to group workers under the router.
+- `parentID` links a child session. **Not used for workers** — a child inherits
+  the parent's permissions and counts as a subagent; see "Child sessions inherit
+  the creator's permissions" below. Workers are top-level sessions.
 - `permissions` takes a `Ruleset`: `[{ action, resource, effect: "allow"|"deny"|"ask" }]`.
 
 `ctx.session.move({ sessionID, directory, delivery? })` → void. Verified.
@@ -212,12 +214,70 @@ Verified in this repo, not host API facts:
 - Recovery only resumes tickets in state `open`. `attention` means a person owes
   a decision, so waking it on startup would answer on their behalf.
 
+## 只读过类型定义的接口（未运行验证）
+
+下面这些是这次改动用到的宿主接口，**全部来自 `@opencode/plugin` 2.5.0 的类型定义和注释，没有在运行中的宿主上验证过**。
+和本文开头「Everything here was checked against a running host」不同，别当成已验证。
+
+**`ctx.session.hook("experimental.idle", cb)`**（`src/host/watch.ts`）
+
+- 会话做完模型工作、且没有待处理输入、即将空闲时触发。对所有会话都触发（Router、用户自己的会话也会），要自己认出是不是 worker。
+- 会话被中断、模型调用失败、或只做了控制类工作（比如手动 compaction）之后**不触发**。
+- 入参带 `background`：还在跑的后台工作，每项有所属 `sessionID`（空闲的会话自己，或它的子代理）。
+  自己名下的 shell/子代理跑完会把它叫醒、钩子再来一次；子代理名下的只会叫醒子代理，只作参考。
+- 钩子里投入的输入（比如一条 synthetic 消息）会在同一次执行里跑，会话不会先变空闲。
+- 标着 Experimental。
+
+**`delivery: "steer" | "queue"`**（`session.prompt`）
+
+- 目标会话正在跑时：`steer` 在它当前这一步结束后送到，`queue` 等它整个回合结束才送到；会话空闲时两者没区别。
+- `tell` 用 `steer`，汇报投给 Router 用 `queue`。
+
+**`ctx.worktree.create({ projectID, from?, branch?, directory?, name? })`**（`src/host/workspace.ts`）
+
+- 返回值里的 `directory` 是实际建出的目录（宿主允许插件替换 worktree 策略，不一定等于传入的 `directory`）。
+- `branch` 是起点 ref，不是新分支的名字。
+- 派单半路失败时代码用 `ctx.worktree.remove({ projectID, directory, force: true })` 收掉刚建的工作树。
+  这两处调用都用了类型断言（`as never`），参数字段名没经过类型检查。
+
+**`ctx.command.transform((editor) => editor.add({ name, description, execute }))`**（`src/index.ts` 的 `/super-router`）
+
+- 注册一条斜杠命令。`execute` 收到 `{ sessionID, prompt, delivery }`：在哪个会话里敲的、敲了什么（`prompt.text`）。
+- 返回 `Promise<void>`，没有直接回话的通道；这里用 `session.synthetic` 把结果写回那个会话。
+
+**`session.update({ sessionID, title?, permissions?, archived?, metadata? })`**
+
+- 类型上可以给已有会话换 `permissions`。接管一个会话当 Router 时用它把 deny 规则写到会话上；
+  投机工单被 Router 接手后也用它把 worker 会话的权限换回普通 worker 的（去掉 `git push*` / `gh *` 的 deny）。
+  已验证过的只有建会话时传 `permissions`（见上文）；**更新已有会话的权限是否即时生效没验证**。
+
+**`session.create({ location: { directory } })`**：把会话建在指定目录里。`isolation: "worktree"` 时 worker 会话这样建在自己的工作树里。
+
+**`ctx.event.subscribe({ types, signal?, onActivity? })`**（`src/host/activity.ts`）
+
+- 返回 `AsyncIterable`。`types: ["session.status"]` 时事件形如
+  `{ type: "session.status", data: { sessionID, status } }`；按类型定义，选中的类型之外还可能混进 `server.connected`，
+  代码按 `type` 过滤。
+- `status` 是 `{ type: "idle" } | { type: "busy" } | { type: "retry", attempt, message, next, action? }`（client 的 `SessionStatus`）。
+- `signal` 是 `AbortSignal`，插件清理时 abort；宿主是否据此结束迭代没验证，所以清理时最多等 100ms 就走。
+- 订阅失败（没有 `ctx.event`、调用抛错）只记日志，`health` 的 `watchdog.status_listener` 会是 `false`。
+- 没验证的：中断、模型调用失败时是否真的会推一条 `idle`；它和 `experimental.idle` 钩子谁先到。
+
+**`ctx.session.context({ sessionID })`**（`superagent_worker_trace`）
+
+- 返回 `SessionMessageInfo[]`：按 `type` 区分的联合，`user` / `synthetic` / `system` / `skill` 有 `text`；
+  `shell` 有 `command`、`status`、`output.output`；`assistant` 有 `content: Array<text | reasoning | tool>`，
+  `tool` 有 `name` 和 `state`（`streaming` / `running` / `completed` / `error`，`completed` 带 `content`，`error` 带 `error`）；
+  `idle` 有 `outcome: "succeeded" | "failed" | "interrupted"`。
+- 摘要函数每一步都按「形状可能不是这样」写：认不出的退回 `JSON.stringify` 截断，不抛错。
+- 类型注释没说它返回的是全部历史还是压缩后实际送给模型的那部分。
+
 ## Not verified yet
 
-- End-to-end `delegate → worker runs → report → router wakes`. The configured
-  provider (`192.168.1.200`) was unreachable during setup, so no real model turn
-  ran.
+- End-to-end `delegate → worker runs → report → router wakes` ran once on a
+  real model (2026-12-09, see BACKLOG.md「已验证端到端」), on the code before
+  the `steer` / idle-hook / worktree changes. Not re-run since.
+- Everything in「只读过类型定义的接口」above.
 - Whether prompting a parent session from inside a child's tool call can
   deadlock.
-- Whether `parentID` visibly groups children in the TUI sidebar.
 - Whether `create({ model })` on a worker session actually pins that model.

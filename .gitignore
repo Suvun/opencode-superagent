@@ -2,5 +2,7 @@ node_modules/
 dist/
 *.tgz
 spike-result.json
-.opencode/plugins/spike.ts
+.opencode/
 pastes/
+# 本地安装产物：内容是绝对路径的 tarball，只对本机有效
+opencode.json

@@ -5,14 +5,28 @@
  * 无论结果如何都留一条回执，最后才落投递队列。回执既是去重依据，也是面板上的近期流量。
  */
 import { newEffect } from "../core/effects.js"
-import { formatTrigger, triage, triggerKey, type Trigger } from "../core/source.js"
+import { formatTrigger, triage, triggerKey, type IntakePolicy, type Trigger } from "../core/source.js"
 import { enqueue } from "./queue.js"
 import type { Ctx } from "./sessions.js"
-import { hasReceipt, pruneReceipts, removeReceipt, saveReceipt } from "./store.js"
+import {
+  hasReceipt,
+  pruneReceipts,
+  removeReceipt,
+  removeTrigger,
+  saveReceipt,
+  saveTrigger,
+  ticketsOnThread,
+} from "./store.js"
 
 export interface IntakeResult {
   readonly status: "duplicate" | "filtered" | "accepted"
   readonly reason: string
+}
+
+/** 投给 Router 的正文怎么写：和准入无关，所以不放进 `IntakePolicy`。 */
+export interface IntakeFormat {
+  /** 投机执行开着：事件正文结尾多一句怎么用 speculative 派单。 */
+  readonly speculation?: boolean
 }
 
 /** 同一进程内正在处理的事件键，用来挡并发重复投递。 */
@@ -38,7 +52,13 @@ async function pruneQuietly(ctx: Ctx, trigger: Trigger): Promise<void> {
  *
  * `enqueue` 抛错会往外抛：投递没落盘就不能让调用方以为收下了。
  */
-export async function intake(ctx: Ctx, trigger: Trigger, routerSessionID: string): Promise<IntakeResult> {
+export async function intake(
+  ctx: Ctx,
+  trigger: Trigger,
+  routerSessionID: string,
+  policy: IntakePolicy = {},
+  format: IntakeFormat = {},
+): Promise<IntakeResult> {
   const key = triggerKey(trigger)
 
   // 0. 「先查后写」不是原子的：同一进程里两个并发请求会都查不到回执，各自投一次。
@@ -48,7 +68,7 @@ export async function intake(ctx: Ctx, trigger: Trigger, routerSessionID: string
   inFlight.add(key)
 
   try {
-    return await accept(ctx, trigger, routerSessionID, key)
+    return await accept(ctx, trigger, routerSessionID, key, policy, format)
   } finally {
     inFlight.delete(key)
   }
@@ -59,6 +79,8 @@ async function accept(
   trigger: Trigger,
   routerSessionID: string,
   key: string,
+  policy: IntakePolicy,
+  format: IntakeFormat,
 ): Promise<IntakeResult> {
   // 1. 同一条事件已经处理过：什么都不写，但照样顺手清理过期回执。
   if (await hasReceipt(ctx.storage, key)) {
@@ -66,8 +88,8 @@ async function accept(
     return { status: "duplicate", reason: "同一条事件已经处理过" }
   }
 
-  // 2. 程序层判断：只挡明显不该进模型的。
-  const verdict = triage(trigger)
+  // 2. 程序层判断：按来源和发件人，不看内容像不像请求。
+  const verdict = triage(trigger, policy)
 
   // 3. 接受与否都留回执，去重靠它。
   await saveReceipt(ctx.storage, {
@@ -86,21 +108,30 @@ async function accept(
     return { status: "filtered", reason: verdict.reason }
   }
 
-  // 4. 落投递队列。这里抛错要往外抛，别静默成功。
+  // 4. 留原文 + 落投递队列。这里抛错要往外抛，别静默成功。
   //    但回执已经写了：不撤掉的话这条事件会被判成「重复」，永久丢失。
   try {
+    // 原文先落盘：Router 派单时只传事件编号，worker 拿到的是这里存的原话，不是转述。
+    await saveTrigger(ctx.storage, key, trigger)
+    // 同一条会话流上已有的工单内联给 Router，它不用凭记忆对号。
+    const related = (await ticketsOnThread(ctx.storage, trigger.source, trigger.threadKey)).map((t) => ({
+      id: t.id,
+      title: t.title,
+      state: t.state,
+    }))
     await enqueue(
       ctx.storage,
       newEffect({
         id: `trigger-${key}-${trigger.at}`,
         kind: "wake",
         sessionID: routerSessionID,
-        text: formatTrigger(trigger),
+        text: formatTrigger(trigger, { key, tickets: related, ...(format.speculation ? { speculation: true } : {}) }),
         now: Date.now(),
       }),
     )
   } catch (error) {
     await removeReceipt(ctx.storage, key).catch(() => {})
+    await removeTrigger(ctx.storage, key).catch(() => {})
     throw error
   }
 

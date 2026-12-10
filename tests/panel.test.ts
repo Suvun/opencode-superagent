@@ -142,7 +142,7 @@ const ELEMENT_IDS = [
 ] as const
 
 /** 在假 DOM 里按给定路径跑一遍面板脚本，返回可断言的节点与请求记录。 */
-async function renderAt(pathname: string): Promise<{
+async function renderAt(pathname: string, board: unknown = BOARD): Promise<{
   node(id: string): FakeNode
   calls: string[]
 }> {
@@ -164,7 +164,7 @@ async function renderAt(pathname: string): Promise<{
 
   const fetchStub = (url: string) => {
     calls.push(url)
-    const body = url.includes("/api/ticket/") ? TICKET : url.includes("/api/dead") ? { dead: [EFFECT] } : BOARD
+    const body = url.includes("/api/ticket/") ? TICKET : url.includes("/api/dead") ? { dead: [EFFECT] } : board
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) })
   }
 
@@ -216,6 +216,19 @@ describe("面板脚本", () => {
 
     expect(view.node("receipts").children).toHaveLength(1)
     expect(text(view.node("receipts"))).toContain("PR 有新评论")
+  })
+
+  it("投机工单、dropped 状态和「本会提前做」都显示出来", async () => {
+    const view = await renderAt("/", {
+      ...BOARD,
+      tickets: [{ id: "T-2", title: "登录 500", state: "dropped", updatedAt: NOW, needsPerson: false, speculative: true }],
+      receipts: [{ ...BOARD.receipts[0], wouldSpeculate: { at: NOW, reason: "命中规则 1" } }],
+    })
+    const row = view.node("tickets").children[0]
+    expect(text(row)).toContain("投机")
+    expect(text(row)).toContain("dropped")
+    expect(row?.children[2]?.children[0]?.className).toBe("state state-dropped")
+    expect(text(view.node("receipts"))).toContain("本会提前做：命中规则 1")
   })
 
   it("详情页渲染元信息、汇报全文、插话与队列消息", async () => {

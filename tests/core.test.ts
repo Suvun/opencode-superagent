@@ -10,6 +10,7 @@ import {
   applyReport,
   formatReport,
   isDuplicateDelivery,
+  reopenForInput,
   isUrgent,
   markFailed,
   newTicketID,
@@ -118,9 +119,20 @@ describe("reportKey / 重复投递判定", () => {
   it("同内容判重，不同内容不判重", () => {
     const key = reportKey("progress", "在改了")
     const delivered = withDelivery(open(), key)
-    expect(isDuplicateDelivery(delivered, key)).toBe(true)
-    expect(isDuplicateDelivery(delivered, reportKey("progress", "还在改"))).toBe(false)
-    expect(isDuplicateDelivery(open(), key)).toBe(false)
+    expect(isDuplicateDelivery(delivered, key, "progress")).toBe(true)
+    expect(isDuplicateDelivery(delivered, reportKey("progress", "还在改"), "progress")).toBe(false)
+    expect(isDuplicateDelivery(open(), key, "progress")).toBe(false)
+  })
+
+  it("指纹相同但会改变工单状态的不算重复：答复之后原样再问一遍，必须再投", () => {
+    const key = reportKey("question", "用方案 A 还是 B？")
+    const asked = withDelivery(applyReport(open(), { status: "question", message: "用方案 A 还是 B？", at: NOW + 1 }), key)
+    // 还在等人回答时原样重试：是重复。
+    expect(isDuplicateDelivery(asked, key, "question")).toBe(true)
+    // 有人答复了，工单回到 open；worker 又原样问了一遍：工单会再次进 attention，不投就没人知道。
+    const answered = reopenForInput(asked, NOW + 2)
+    expect(answered.state).toBe("open")
+    expect(isDuplicateDelivery(answered, key, "question")).toBe(false)
   })
 })
 

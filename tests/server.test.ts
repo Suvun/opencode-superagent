@@ -289,7 +289,56 @@ describe("跨站请求的防线", () => {
     )
     expect(res.status).toBe(200)
   })
+
+  // rebinding 之后攻击者页面与本服务同源，读接口不需要 CORS 头就能拿到响应，
+  // 所以 Host 校验必须罩住所有路由，不只是写入口。
+  const READ_PATHS = ["/", "/api/board", "/api/ticket/T-1", "/api/dead", "/ticket/T-1", "/dead", "/health"]
+
+  it.each(READ_PATHS)("读接口 %s 在 Host 不是本机名时也 403，且不泄漏内容", async (path) => {
+    let served = false
+    const server = await boot({
+      board: async () => ((served = true), BOARD),
+      ticket: async () => ((served = true), TICKET),
+      deadLetters: async () => ((served = true), [DEAD]),
+    })
+    const res = await rawGet(`${server.url}${path}`, { host: "evil.example.com" })
+    expect(res.status).toBe(403)
+    expect(res.text).toContain("untrusted host")
+    expect(res.text).not.toContain(TICKET.request)
+    expect(served).toBe(false)
+  })
+
+  it.each(READ_PATHS)("读接口 %s 用本机名访问照常 200", async (path) => {
+    const server = await boot()
+    const res = await rawGet(`${server.url}${path}`, { host: new URL(server.url).host })
+    expect(res.status).toBe(200)
+  })
+
+  it("读接口的 Host 端口对不上也 403", async () => {
+    const server = await boot()
+    const res = await rawGet(`${server.url}/api/board`, { host: "127.0.0.1:1" })
+    expect(res.status).toBe(403)
+  })
 })
+
+function rawGet(url: string, headers: Record<string, string>): Promise<{ status: number; text: string }> {
+  const target = new URL(url)
+  return new Promise((resolve, reject) => {
+    const req = request(
+      { hostname: target.hostname, port: target.port, path: target.pathname, method: "GET", headers },
+      (res) => {
+        let text = ""
+        res.setEncoding("utf8")
+        res.on("data", (chunk) => {
+          text += chunk
+        })
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, text }))
+      },
+    )
+    req.on("error", reject)
+    req.end()
+  })
+}
 
 describe("工单详情的路由", () => {
   it("/api/ticket/<id> 返回完整详情，含汇报全文与队列消息", async () => {

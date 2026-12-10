@@ -6,20 +6,33 @@
 
 - [x] **固定 id 的 Router 会话**。按目录哈希派生 `ses_superagent_router_<hash>`，有就复用。
       已验证：建出、标题 `⚡ Super Router`、`session.get` 能按 id 取回。
-      未验证：`parentID` 是否在 UI 里把 worker 分组到 Router 下面。
+      （worker 后来改成不带 `parentID` 的顶层会话，原先「UI 里是否分组」这条不再适用。）
 - [x] **Router 结构上不能动手**。`shell`/`edit`/`execute` 权限 deny。
       已验证：`ctx.permission.assert` 三项均返回 `Permission denied`，对照组 allow 放行。
 - [x] **派单后立刻应答**。`delegate` 不等待，直接返回工单号。
 - [x] **汇报去重**。`status + 正文` 指纹，重试只投一次。纯函数测试覆盖。
+      后来补了一个条件：指纹相同**且不会改变工单状态**才算重复。修掉了「答复之后 worker 原样再问一遍，
+      工单进了 attention 但 Router 没被叫醒」。
+- [x] **已结束工单不收迟到汇报**。`stopped`/`failed` 之后什么都不收，`done` 之后只收 `failed`；
+      不收的既不记录也不转给 Router。原样重试的仍按「内容相同」处理。测试覆盖。
 - [x] **汇报截断（Inline & Spill 最小版）**。超 `reportLimit` 截断，全文留工单。测试覆盖。
 - [x] **持久投递队列**。落盘 Effect + 2s 排空 + 2s→60s 退避 + 5 次放弃且不删。
       纯逻辑（退避/到期/死亡）有测试；排空循环本身只能靠运行时验证。
 - [x] **用户中途插话**。`superagent_tell` 把消息投进正在跑的 worker，不打断当前步骤。
+      现在用 `steer` 投递：worker 当前这一步结束就收到，不用等整个回合结束（以前实际是 `queue`）。
+      汇报投给 Router 仍是 `queue`。依据是宿主类型注释，**未在真实宿主验证**。
+- [x] **worker 不能调调度工具**。worker 会话调 `delegate`/`stop_ticket`/`tell`/`pause`/`retry_dead` 一律被拒；
+      `tickets`/`ticket_detail`/`health`/`report` 不拦。测试覆盖。
+- [x] **Router 转交原话**。提示词改成转交原话、不拆步骤不写验收标准；`delegate` 新增可选 `note`
+      （路由背景/用户明确的限制，上限 200 字，超了直接拒）。模型实际是否照做未在真实会话里观察过。
 - [x] **并发上限**。`maxWorkers` 满了拒绝派单并列出占用者。
 - [x] **重启恢复**。`open` 状态的工单投续跑说明；worker 会话没了标 failed；`attention` 不自动唤醒。
 - [x] **暂停/恢复**。`superagent_pause`，暂停时队列挂起不投也不丢。
 - [x] **健康视图**。`superagent_health`：并发占用、队列积压、失败投递、需要人拍板的工单。
-- [x] **死信可救**。失败 5 次的投递留在存储里，对应工单拉到 `attention`，`superagent_retry_dead` 可重发。
+- [x] **死信可救**。失败 5 次的投递留在存储里，`superagent_retry_dead` 可重发。
+      失败记在工单的 `deliveryFailure` 字段上，不再用一条 question 汇报覆盖 `report`；未结束的工单同时拉到
+      `attention`，已结束的状态不变但同样被标记，并出现在 `health` 的 `needs_person` 和面板的需要人看里；
+      重发成功后标记自动清掉。
 - [x] **Router 不能用 subagent 绕过限制**。`subagent` 也 deny 了（reviewer 指出的漏洞）。
 - [x] **派单不留幽灵会话**。工单落盘失败时中断已经开起来的 worker。
 - [x] **停止时取消待投递**。`stop_ticket` 会删掉该工单排队的 Effect，否则队列下一轮会把已停的 worker 重新唤醒。
@@ -28,7 +41,10 @@
       `report` 入队失败会回滚去重指纹，避免汇报永久丢失。
 - [x] **恢复不误判**。`session.get` 只有报错文本像「不存在」才标 failed，启动期瞬时错误跳过本轮。
 - [x] **派单不留窗口**。并发判断加了在途占位；`spawnWorker` 里 prompt 失败会 interrupt + remove 掉刚建的会话。
+      占位后来改为保持到工单落盘之后才释放（原来在落盘前就释放，有一个小窗口）。
+- [x] **投递 id 不撞**。id 加了进程内序号；以前是「前缀-工单-毫秒」，同一毫秒对同一工单入队两条会互相覆盖并丢一条。
 - [x] **core 单元测试**。54 个用例覆盖状态迁移、终态规则、去重、退避、到期选择、截断、复活、attention 与 reopen。
+      现在全仓共 432 个用例（11 个测试文件）：除了 core 的纯函数，还有用假宿主把插件 `setup` 真跑起来的工具层用例（`tests/tools.test.ts`）。
 
 ## 已验证端到端
 
@@ -44,12 +60,22 @@
 
 ## 让它更像 super agent
 
-- [ ] **worker 静默检测**。worker 卡住没人知道。
-      手法：`session.active()` 插件拿不到，要订阅 `session.status`（idle/busy/retry）
-      或 `session.hook("experimental.idle")`，自己在内存里维护 running 集合。
-- [ ] **重派**。`stop_ticket` 之后要重新描述一遍任务；应该能从工单直接重开。
-- [ ] **面板**。README 里那些状态目前只能靠工具查。
-      opencode 的 GUI 插件（`./gui-experimental`）可以加面板，但只能验证到 typecheck。
+- [x] **worker 静默检测（没汇报就停的那一半）**。用 `session.hook("experimental.idle")`：工单还是 `open` 时，
+      第一次由系统直接催 worker 汇报（不惊动 Router），再犯就拉到 `attention` 并叫醒 Router（「没汇报就停了」），
+      名额随之放出。它自己名下还有后台工作、或还有投给它的消息在队列里时不判。
+      **未在真实宿主验证**（只在假宿主上测过）。
+      钩子在中断/模型失败后不触发的那一半，现在由下面的状态监听兜。
+- [x] **Watchdog**（2026-12-09，假宿主测试覆盖，**未在真实宿主验证**）。两层：
+      - 状态监听（不用模型）：订阅 `session.status`，内存里记每个会话的 idle/busy/retry 和起点。worker 变 idle，
+        5 秒后仍是 idle、空闲钩子没来过、工单 `open`、没有投给它的消息在路上，就判成「被中断或模型调用失败后停住」：
+        工单拉到 `attention`，叫醒现在的 Router（「停住了，没有汇报」），不叫醒 worker（可能是人手动停的）。
+      - Watchdog 会话：每 `watchdogIntervalMinutes`（默认 5）分钟收集四种信号（`stalled`/`retrying`/`undelivered`/`queue-stuck`），
+        30 分钟冷却，有新的才建会话并投摘要，没有就不叫醒模型。它只通过工具行动：`worker_trace` 看轨迹、`tell` 催、
+        `escalate` 交给 Router、`stop_ticket`、`retry_dead`；不能 `delegate`/`pause`/换 Router。
+      「一直 busy 但没进展」现在能看出来（`stalled`）；「方向是否偏离」交给 Watchdog 读轨迹后判断，程序层不猜。
+- [ ] **重派**（部分解决）。`done`/`failed` 的工单现在可以 `tell` 续跑：重新打开，在原 worker 会话里接着做
+      （续跑不检查并发上限）。`stopped` 之后仍要重新派单、重述任务；应该能从工单直接重开。
+- [x] **面板**。已做，见下面「信道」一节（HTTP 页面 + 侧栏面板）。
 - [ ] **提示词在线可改**。现在改 Router 提示词要改代码。
       `ctx.agent.transform` + `ctx.agent.reload()` 应该能做，未验证。
 
@@ -65,10 +91,17 @@
 
 - [ ] **事件去重只在单进程内原子**。`intake` 用了一个在途集合挡同进程并发，跨进程的
       「同一条事件同时到两次」仍可能投两遍（取舍：重复投递比丢事件便宜）。
-- [ ] **worker 静默停住时工单永远 `open`**。2026-12-09 实测遇到一次：worker 被重启打断后
-      `recover` 成功投了续跑消息，它做了两步工具调用就 idle 了，没有调 `report`。
-      工单一直 `open`，health 也只说「在跑」。要修得先能监听「worker 会话变 idle」，
-      也就是文章第 6 节的 Watchdog；在那之前只能靠人看 `ticket_detail`。
+- [ ] **worker 静默停住时工单永远 `open`**（大部分已处理，未在真实宿主验证）。2026-12-09 实测遇到一次：
+      worker 被重启打断后 `recover` 成功投了续跑消息，它做了两步工具调用就 idle 了，没有调 `report`。
+      现在用空闲钩子处理（见上「worker 静默检测」），钩子不触发的中断/模型失败由状态监听兜（见上「Watchdog」），
+      两者都只在假宿主上测过。仍然覆盖不到的：插件重启后、worker 下一次状态变化之前，状态监听不知道它停没停。
+- [ ] **`tell` 用 `steer` 的投递时机未在真实宿主验证**。「当前这一步结束就到」来自宿主类型注释。
+- [ ] **`allowedSenders` 依赖适配器如实填写 `from`**。`from` 是调用方自己填的，HTTP 入口没有鉴权；
+      名单挡得住「没配进来的适配器」，挡不住一个会冒名的调用方。接 GitHub/IM 时要在适配器里做签名校验。
+- [ ] **`isolation: "worktree"` 未在真实宿主验证**。`ctx.worktree.create` 与 `session.create({ location })`
+      只对过类型定义（调用处还用了类型断言），没真跑过，所以没设为默认。
+      工作树完成后**不自动清理**，分支合并回主工作区要人来做。
+- [ ] **续跑不检查并发上限**。对 `done`/`failed` 的工单 `tell` 会直接重开，可能让在跑的超过 `maxWorkers`。
 - [ ] **面板只在 package 源下加载**。目录加载（`plugins: ["./"]`）时宿主不读 `./gui-experimental`，
       面板不出现；装成 tarball 才行，代价是改代码要重新打包。已写进 README。
       真要顺手的话，可以做一个 `pnpm run dev` 同时盯着 src 变化自动重打包。
@@ -80,9 +113,49 @@
 - [ ] **`setup` 只在服务进程启动时跑一次**。改了插件代码必须重启 OpenCode 服务，
       否则内存里还是旧模块（已写进 README）。这解释了为什么「改了代码但面板没出现」。
 
-- [ ] **`opencode session list` 不列出 Router 会话**。API `/api/session?directory=` 里有，
-      自定义 id、emoji 标题、`super-router` agent、permissions 都能单独排除，原因未查明。
-      桌面侧边栏是否显示未验证。
+- [ ] **`opencode session list` 不列出 Router 会话**（原因已查明，修复未在真实宿主验证）。
+      宿主按项目 id 列会话，项目 id 取自仓库根提交。本机的 Router 建于 2026-12-09 09:43，当时根提交是
+      `d8c3499`；09:57 一次 rebase 把根提交改写成 `0e146d1`，项目 id 跟着变了。Router 的 id 固定、有就复用，
+      于是一直挂在旧项目 `d8c3499…` 下；之后建的 worker 归在新项目下，所以列表里有 worker、没有 Router。
+      用 `opencode session export` 对比两者的 `projectID` 确认的。
+      修法：`ensureRouter` 每次启动比一下项目 id，不一致就 `session.move` 回当前目录（假宿主测试覆盖）。
+      **没验证的是**：对同一个目录 `move` 会不会让宿主重新归档项目 id。不会的话日志会提示，
+      退路不用删会话了：`/super-router new` 新建一个（归在当前项目下，列表里看得到），旧的停用但保留。
+- [x] **调度会话读文件不再逐次问人**（2026-12-09，实际遇到后修的）。Router 的规则表原先只有四条 deny，
+      没匹配上的动作宿主一律弹框；让它总结一段粘贴文本连弹了四次 glob。现在只读动作明确放行，Router 与 Watchdog
+      共用 `src/host/permissions.ts`；旧 Router 会话启动时补规则并保留会话上已有的。
+      查证方式：用 `opencode api GET /api/agent` 和 `/api/session/<id>` 读出 `build` 与 Router 的规则表对比。
+      未验证：补规则用的 `session.update({permissions})` 是否即时生效；「后面的规则盖前面的」这条语义。
+- [x] **Watchdog 审查后的几处收紧**（2026-12-09）。Watchdog 只能给 `open` 的工单补话（否则等于替人回答问题或替人决定重开），
+      它的补话在 worker 那边显示为「Watchdog 提醒」；Watchdog 会话不能被设为 Router；同一个信号的冷却每报一次翻倍、
+      封顶一天（一个不会自己消失的信号原先会每半小时叫醒它一次）；催问和停住上报在入队失败时回滚工单；
+      `maxWorkers: 0.5` 这类配置不再被取整成 0。
+- [ ] **新建/更换 Router 未在真实宿主验证**（2026-12-09 加的，假宿主测试覆盖）。`/super-router` 命令与
+      `superagent_router` 工具：`new` 新建并切换、`here`/`adopt` 接管已有会话；在途消息改投、工单改向新 Router 汇报、
+      交接说明、旧 Router 停用且不能再调度、重启后保持。没验证的：`ctx.command.transform` 注册的命令在界面里
+      能不能敲出来、`session.update({permissions})` 是否真的收掉已有会话的权限、命令回执（synthetic）怎么显示。
+      已知边角：切换的瞬间如果队列正好在投某条给旧 Router 的消息，那条会送进旧会话。
+      面板还不显示「现在的 Router 是谁」，只能用 `/super-router` 看。
+- [ ] **Watchdog 未在真实宿主验证**（2026-12-09 加的，假宿主测试覆盖）。没验证的：`ctx.event.subscribe`
+      是否真推 `session.status`、事件里的字段是不是类型定义写的那样、空闲钩子和 idle 状态事件谁先到
+      （代码按「都有可能」写的：5 秒延迟 + 30 秒宽限）；`session.context` 返回的消息形状（`worker_trace` 认不出的退回 JSON 截断）；
+      Watchdog agent 的注册和它的会话在界面里的样子；提示词让它「同一张工单只催一次」模型是否照做。
+      两点局限照实记下：
+      - **它和插件在同一个进程里**，进程死了它也死。这不是论文里那种独立的外部控制回路——插件整个挂掉时，
+        没有任何东西会发现。投递队列真不转时，投给 Watchdog 的那条摘要也一样送不出去，只能在 `health` 里看到信号。
+      - **提示词仍写死在代码里**，Watchdog 不能在线改提示词（Router 的也一样，见「提示词在线可改」）。
+      另外：状态表只在内存里，重启后到下一次状态变化之前所有会话都是「未知」，那段时间不会有 `stalled`/`retrying`；
+      存的 Watchdog 会话 `session.get` 失败就重建，宿主瞬时出错时可能多建一个。
+- [ ] **投机执行未在真实宿主验证**（2026-12-09 加的，假宿主测试覆盖）。照实记下局限：
+      - 它的安全性靠两样东西兜底：工作树隔离（`ctx.worktree.create/remove`）和权限规则（`git push*`/`gh *` deny 排在放行后面，
+        「后面的盖前面的」）。**两者都没实测**。`git push*` 是整值通配，盖不住 `git -C dir push` 这类换写法，只能靠提示词。
+        被接手后用 `session.update` 恢复权限，这个接口对已有会话是否即时生效也没验证。
+      - 目前事件只能靠手动往 `/trigger` 投，没有 IM/GitHub 适配器，实际可供投机的信号很少。
+      - Router 模型是否会按规则克制地使用它（不把明确请求标成投机、拿不准就不做），没有观察过。先开 `observe` 看回执。
+      - 时间预算跟着 Watchdog 的 tick 查，最多晚一个间隔；`watchdogIntervalMinutes: 0` 时是每分钟一次。
+      - 投机 worker 是无人值守的，弹出来的权限框没人点。它的会话规则 = 普通 worker 那份 + 两条 deny，
+        常用动作会不会弹框取决于普通 worker 那份和所用 agent（默认 `build`，Router 可以指定别的）的规则；测试里按
+        「`build` 打底 + 会话规则」核对过常用动作都是放行，真实宿主上没核对。
 - [ ] **worker 不能用 subagent**。不用 `parentID` 后它不再是子代理，但也没验证过它能开子代理。
 - [ ] **report 被 paste-to-file 插件转成附件**。正文超过该插件的 `maxChars`（本机 600）时，
       Router 收到的是附件提示 + 需要自己 `read` 一次。不是我们的 bug，但 `reportLimit` 默认 1200
@@ -105,6 +178,8 @@
       去重按 `source + id`，回执保留 7 天。已验证（2026-12-09 curl 实跑 + 18 条服务测试）：
       接受、重复、噪音过滤、短内容过滤、空 body、坏 JSON 400、未知路径 404、超 64KB 413、
       `onTrigger`/`board` 抛错回 500 不崩、端口被占 reject（错误含端口号）、`close()` 幂等。
+      之后改过（有测试覆盖，没再 curl 实跑）：删掉「短于 8 字拒绝」，改为按 `allowedSenders`
+      （`"来源:发件人"` / `"来源:*"`）准入；`Host` 校验从 `/trigger` 扩到所有路由（面板页、`/api/*`、`/health`）。
 - [x] **跨站写入的防线**（复核发现，已修）。`/trigger` 原先只看 body 不看 `content-type`，
       任意网页可以用 `text/plain` 简单请求往本机回环写事件 → Router 派单 → worker 有 shell/edit。
       现在非 JSON 一律 415，`Host` 必须是回环名/绑定地址（挡 DNS rebinding）否则 403。
@@ -132,9 +207,24 @@
 ## 主动能力（文章第 3 节，最贵也最容易烦人）
 
 - [ ] **两级过滤**：程序层白名单 fast path → 模型层 slow path。
+      程序层现在有按来源/发件人的名单（`allowedSenders`），模型层就是 Router 自己判断；
+      名单依赖适配器如实填 `from`，见「已知未覆盖」。
 - [ ] **订阅与直通**：thread → session 映射，已归属的后续事件不经过 Router。
+      已做前置一小步（假宿主测试覆盖）：通过准入的事件原文按去重键存下来（和回执同样保留 7 天）；
+      投给 Router 的消息带「事件编号」和这条会话流上已有的工单（最多内联 5 张）；Router 用
+      `superagent_delegate({ trigger_id })` 派单，worker 收到事件原文而不是转述；同一条事件只能派一次
+      （被 stop 后可重派）；工单记下 `origin`（source / threadKey / triggerKey）。
+      **后续事件仍然经过 Router**，还不是直通。
 - [ ] **Eval / Decision 层**：算不算活、谁有权派。现在的 Ticket 是单层，没有这一层。
-- [ ] **投机执行**。
+- [x] **投机执行**（2026-12-09，假宿主测试覆盖，**未在真实宿主验证**，默认关）。论文 3.4 节「提前行动」：
+      人在 `speculationRules` 里写自然语言规则；Router 看到不是明确请求、但命中规则的外部事件，用
+      `superagent_delegate({ trigger_id, speculative: true, reason })` 派单。`speculation` 三档：`off`（不提、拒收）、
+      `observe`（不执行，只在事件回执上记「本会提前做」和理由）、`auto`（执行）。没有规则等同 `off`。
+      投机工单强制独立工作树、独立名额 `maxSpeculative`（默认 1，不占 `maxWorkers`）、worker 权限多两条 deny
+      （`git push*`、`gh *`，排在放行后面）。新增汇报状态/终态 `dropped`：`progress` 只记录，`question` 不收，
+      `failed`/`dropped` 无声丢弃并删工作树，只有 `done` 叫醒 Router（「提前做好了（没人要求）」）。
+      没汇报就停两次、异常停住、超过 `speculativeMinutes`（默认 30）、重启，都直接 `dropped` + 删工作树，不上报；
+      不产生 Watchdog 信号。Router `tell` 一张投机工单即接手：去掉标记、`session.update` 恢复普通 worker 权限。
 
 ## 多平台（明确不做，但记下结论）
 
