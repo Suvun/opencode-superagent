@@ -9,6 +9,7 @@ import { Panel, Plugin, type PanelTab } from "@opencode/plugin/gui"
 import { createResource, createSignal, For, onCleanup, onMount, Show } from "solid-js"
 
 import { portForDirectory } from "./core/port.js"
+import { markWorkersViewed, type ViewClient } from "./gui-viewed.js"
 
 /** 服务端给每个工作区派生的端口，和 `src/core/port.ts` 是同一份实现。 */
 function baseURL(directory: string | undefined): string {
@@ -319,6 +320,11 @@ const tab: PanelTab = {
 }
 
 export default Plugin.define({
+  main(ctx) {
+    const controller = new AbortController()
+    void markWorkersViewed(() => ctx.client as unknown as ViewClient, controller.signal)
+    return () => controller.abort()
+  },
   setup(ctx) {
     ctx.add(Panel, {
       id: "board",

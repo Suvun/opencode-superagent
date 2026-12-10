@@ -146,6 +146,10 @@
       状态监听改听 `session.execution.*`；会话上的 `browser * allow` / `skill * allow` 盖掉了全局配置里的禁令和技能名单（Router 工具从 38 个变 81 个），已去掉；
       旧的 Router 指针没删，一个工作树里提交着旧配置、宿主在那里跑起旧版本插件，又把别的项目的 Router 搬走了一次，现在每次启动都删。
       **未测**：事件入口、Router 新建/更换、投机执行（后来移除了）、死信、暂停/恢复、三个网页、Watchdog 会话本身、重启恢复。
+- [x] **给 Router 附文件，读的时候弹「访问项目目录之外的文件」**（2026-12-10 实测修复）。附件在 `<临时目录>/opencode/uploads/<随机>/`，
+      调度规则放行了这一个目录（两种路径写法）；用 super-router agent 读上传目录里的文件，不弹框，实测通过。
+      同时查清 Router 末尾的 `browser * allow` / `skill browser allow` 是桌面端浏览器开关加的（开关管增删，判定时宿主也不看这条），
+      插件不再删它，之前每次启动来回改的情况没了；刷新结果读回确认后记在 health 的 `router_permissions`，实测 `unchanged`。
 - [ ] **只用 `super-router` agent、不带会话规则的会话能开子代理动手**（实测）。宿主把全局配置里的规则追加在 agent 规则后面，
       全局的 `subagent general/explore/reviewer allow` 盖掉了 agent 上的 `subagent * deny`。Router 会话本身是安全的（会话规则排在更后面，实测它没有子代理工具），
       但在界面里把任意会话的 agent 切成 `super-router`、或 `opencode run --agent super-router` 新开的会话不受约束。目前没有办法在 agent 这一层压过全局规则。

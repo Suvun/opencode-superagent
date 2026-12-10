@@ -50,9 +50,10 @@ import {
 } from "./core/failover.js"
 import { startFailover, type FailoverHandle, type FailoverRole } from "./host/failover.js"
 import { installDispatcherGuard, type GuardHandle } from "./host/guard.js"
+import { isWorkerSession, workerMetadata } from "./core/viewed.js"
 import { enqueue, startQueue } from "./host/queue.js"
 import { recoverTickets } from "./host/recover.js"
-import { adoptRouter, createRouter, ensureRouter, replaceRouter, ROUTER_TITLE } from "./host/router.js"
+import { adoptRouter, createRouter, ensureRouter, replaceRouter, ROUTER_PERMISSIONS_KEY, ROUTER_TITLE } from "./host/router.js"
 import { startServer, type EffectView, type StartedServer } from "./host/server.js"
 import { intake } from "./host/trigger.js"
 import { watchWorkers } from "./host/watch.js"
@@ -554,6 +555,7 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
               }),
               agent,
               ...(workerModel ? { model: workerModel } : {}),
+              ticketID,
             })
           } catch (error) {
             return json(`派单失败：${error instanceof Error ? error.message : String(error)}`)
@@ -812,6 +814,8 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
               }
             : { active: false, reason: "没配 routerModel / workerModel / watchdogModel / fallbackModels，模型失败时不会自动切换" },
           dispatcher_guard: runtime.guard?.tools() ?? [],
+          // 启动时 Router 的权限规则检查过没有、结果如何（unchanged / updated / rewritten / not-applied / error）。
+          router_permissions: (await ctx.storage.get(ROUTER_PERMISSIONS_KEY)) ?? null,
           watchdog: {
             enabled: config.watchdogIntervalMinutes > 0,
             interval_minutes: config.watchdogIntervalMinutes,
@@ -1076,6 +1080,34 @@ const toEffectView = (effect: Effect): EffectView => ({
   dead: isDead(effect),
 })
 
+const WORKER_TAGS_KEY = "state/worker-tags"
+
+/**
+ * 给这个工作区以前建的 worker 会话补上 metadata 标记（见 core/viewed.ts）。每个工作区只做一次。
+ * 会话已经没了、或者宿主拒绝，都跳过：只是少一个自动标已读，不影响工单。
+ */
+async function tagExistingWorkers(ctx: Ctx): Promise<number> {
+  if ((await ctx.storage.get(WORKER_TAGS_KEY)) === 1) return 0
+  let tagged = 0
+  for (const ticket of await listTickets(ctx.storage)) {
+    if (!ticket.workerSessionID) continue
+    try {
+      const session = (await ctx.session.get({ sessionID: ticket.workerSessionID as never })) as { metadata?: unknown }
+      if (isWorkerSession(session.metadata)) continue
+      const metadata = typeof session.metadata === "object" && session.metadata !== null ? session.metadata : {}
+      await ctx.session.update({
+        sessionID: ticket.workerSessionID as never,
+        metadata: { ...(metadata as object), ...workerMetadata(ticket.id) } as never,
+      })
+      tagged += 1
+    } catch {
+      // 会话没了或者宿主拒绝：跳过。
+    }
+  }
+  await ctx.storage.set(WORKER_TAGS_KEY, 1 as never)
+  return tagged
+}
+
 export default Plugin.define({
   id: "superagent",
   async setup(host) {
@@ -1161,6 +1193,11 @@ export default Plugin.define({
     } catch (error) {
       console.error("[superagent] 恢复中断的工单时出错：", error)
     }
+
+    // 以前建的 worker 会话没有标记，桌面端认不出来、不会自动标已读：补一次。只做一次。
+    await tagExistingWorkers(ctx).catch((error) => {
+      console.error("[superagent] 给已有 worker 会话补标记时出错：", error)
+    })
 
     // worker 没汇报就停住：催一次，再犯上报给 Router。钩子是实验接口，挂不上不该拖垮插件。
     // 钩子处理过的空闲要告诉状态监听，免得同一次空闲又被当成「停住了」上报一遍。

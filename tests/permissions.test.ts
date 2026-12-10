@@ -3,9 +3,12 @@ import { describe, expect, it } from "vitest"
 import {
   DISPATCHER_PERMISSIONS,
   hasDispatcherPermissions,
+  refreshDispatcherPermissions,
+  uploadDirectories,
   withDispatcherPermissions,
   type PermissionRule,
 } from "../src/host/permissions.js"
+import type { Ctx } from "../src/host/sessions.js"
 
 /**
  * 宿主的判定方式：整值通配，按顺序找，后面的盖前面的；一条都没匹配上返回 undefined，
@@ -130,10 +133,10 @@ describe("不替用户改全局配置里表过态的事", () => {
     ...DISPATCHER_PERMISSIONS.filter((rule) => rule.effect === "deny"),
   ]
 
-  it("上一版写进会话的那两条通配放行：被认出来需要更新，补规则时拿掉", () => {
+  it("上一版写进会话的 skill 通配放行：被认出来需要更新，补规则时拿掉；browser 的归桌面端开关管，留着", () => {
     expect(hasDispatcherPermissions(PREVIOUS)).toBe(false)
     const fixed = withDispatcherPermissions(PREVIOUS)
-    expect(fixed).not.toContainEqual({ action: "browser", resource: "*", effect: "allow" })
+    expect(fixed).toContainEqual({ action: "browser", resource: "*", effect: "allow" })
     expect(fixed).not.toContainEqual({ action: "skill", resource: "*", effect: "allow" })
     expect(hasDispatcherPermissions(fixed)).toBe(true)
     expect(effectOf(fixed, "glob", "a/*")).toBe("allow")
@@ -143,5 +146,61 @@ describe("不替用户改全局配置里表过态的事", () => {
   it("针对单个技能的放行不动：那不是通配，盖不掉用户的整张名单", () => {
     const fixed = withDispatcherPermissions([...PREVIOUS, { action: "skill", resource: "pdf", effect: "allow" }])
     expect(fixed).toContainEqual({ action: "skill", resource: "pdf", effect: "allow" })
+  })
+})
+
+describe("桌面端附件目录", () => {
+  it("只放行宿主的上传目录，项目外别的地方照旧要问", async () => {
+    const { tmpdir } = await import("node:os")
+    const { join } = await import("node:path")
+    const upload = join(tmpdir(), "opencode", "uploads", "0df10c96-09e2-46c7-b4fb-c8bd85b81bf5", "*")
+    expect(effectOf(DISPATCHER_PERMISSIONS, "external_directory", upload)).toBe("allow")
+    expect(effectOf(DISPATCHER_PERMISSIONS, "external_directory", "/Users/someone/.ssh/*")).toBeUndefined()
+    expect(effectOf(DISPATCHER_PERMISSIONS, "external_directory", join(tmpdir(), "other", "*"))).toBeUndefined()
+  })
+
+  it("临时目录的原样路径和真实路径都写（macOS 上 /var 是 /private/var 的链接）", () => {
+    expect(uploadDirectories("/definitely/not/here")).toEqual(["/definitely/not/here/opencode/uploads"])
+    const dirs = uploadDirectories()
+    expect(dirs.length).toBeGreaterThanOrEqual(1)
+    expect(dirs.every((dir) => dir.endsWith("/opencode/uploads"))).toBe(true)
+  })
+})
+
+describe("启动时刷新调度会话的规则：结果要读回来确认", () => {
+  const stale = [{ action: "read", resource: "*", effect: "allow" as const }, { action: "browser", resource: "*", effect: "allow" as const }]
+
+  function fakeCtx(applies: boolean) {
+    let stored: unknown[] = stale
+    const ctx = {
+      storage: { async get() {}, async set() {} },
+      session: {
+        async update(input: { permissions?: unknown[] }) {
+          if (applies && input.permissions) stored = input.permissions
+        },
+        async get() {
+          return { permissions: stored }
+        },
+      },
+    } as unknown as Ctx
+    return ctx
+  }
+
+  it("已经是最新的：unchanged，不写", async () => {
+    const ctx = fakeCtx(true)
+    expect(await refreshDispatcherPermissions(ctx, "ses_r", { permissions: withDispatcherPermissions([]) })).toEqual({ outcome: "unchanged" })
+  })
+
+  it("写了并且生效：updated", async () => {
+    const ctx = fakeCtx(true)
+    expect(await refreshDispatcherPermissions(ctx, "ses_r", { permissions: stale })).toEqual({ outcome: "updated" })
+  })
+
+  it("写了但读回来还是旧的：not-applied，并带上读到的规则", async () => {
+    const ctx = fakeCtx(false)
+    expect(await refreshDispatcherPermissions(ctx, "ses_r", { permissions: stale })).toEqual({
+      outcome: "not-applied",
+      found: ["read * allow", "browser * allow"],
+    })
   })
 })

@@ -4,6 +4,7 @@
  */
 import { Plugin } from "@opencode/plugin"
 
+import { workerMetadata } from "../core/viewed.js"
 import { cloneRules, type PermissionRule } from "./permissions.js"
 
 export type Ctx = Plugin.Context
@@ -38,6 +39,10 @@ export interface WorkerSpec {
   readonly agent?: string
   /** Model for this worker; omitted means the host default. */
   readonly model?: { providerID: string; id: string }
+  /**
+   * 工单号。会写进会话 metadata，桌面端靠它认出这是 worker，变空闲时自动标已读（见 core/viewed.ts）。
+   */
+  readonly ticketID?: string
 }
 
 /**
@@ -49,6 +54,7 @@ export async function spawnWorker(ctx: Ctx, spec: WorkerSpec): Promise<string> {
     title: spec.title,
     ...(spec.agent ? { agent: spec.agent as never } : {}),
     ...(spec.model ? { model: spec.model as never } : {}),
+    ...(spec.ticketID ? { metadata: workerMetadata(spec.ticketID) as never } : {}),
     permissions: cloneRules(WORKER_PERMISSIONS) as never,
   })
   const workerSessionID = created.id as string

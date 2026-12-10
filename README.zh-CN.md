@@ -225,6 +225,12 @@ Router / Watchdog 的权限规则里有 `shell`/`edit`/`subagent` 等 deny，但
 或者会话是现在的 / 换下来的 Router、Watchdog，就直接返回拒绝，不执行。判断出错时放行（权限规则仍在第一道）。
 `superagent_health` 的 `dispatcher_guard` 列出实际包上了哪些工具。2026-12-10 在真实宿主上验过：模型发起的 subagent 调用被拒，拒绝原因能传到模型。
 
+**worker 会话不留未读蓝点。**
+你只和 Router 说话，worker 的结果由 Router 转述，worker 会话本身没人需要点开。插件建 worker 时在会话 metadata 里打上
+`superagent: {role: "worker"}` 标记；桌面端那一半（侧栏面板所在的 GUI 包，在应用主进程里跑）看到带标记的会话变空闲就标已读，
+启动时也会把以前留下的清掉。服务端插件没有「标已读」的接口，所以这件事只能由桌面端做：**只在按「包」安装时生效**（见「侧栏面板」），
+从 git 装的话没有 GUI 包，蓝点照旧。加标记之前建的 worker，插件启动时会补一次标记。
+
 **投递是持久队列，不是一次调用。**
 `report` / `tell` / 恢复消息都先落盘成 Effect，再由 2 秒一轮的队列真的送进会话。失败按 2s→4s→8s→16s→60s 退避重试，
 5 次放弃。放弃的**不删除**，留在存储里给 `superagent_health` 看。暂停时队列挂起，不投也不丢。
@@ -274,6 +280,13 @@ opencode 的 agent 没有工具白名单字段，权限是唯一等价手段（D
 的写能力工具也会被一并放开，而它们「没匹配上所以要问人」恰好是一道保险。旧版本建的 Router 会话在启动时补上新规则，
 会话上别人加的规则（你点过的「始终允许」）留着，我们的 deny 排在最后。
 规则「后面的盖前面的」是从内置 agent 的规则表推出来的，**没有在真实宿主上单独验证**。
+
+桌面端附带的文件存在项目外面：`<系统临时目录>/opencode/uploads/<随机目录>/`，读它除了 `read` 还要 `external_directory`。
+Router 只放行这一个目录，项目外别的地方不放：它能不问人联网，再能不问人读整个磁盘（`~/.ssh` 之类），一段恶意网页就能让它读了密钥再发出去。
+在那个弹框上点「始终允许」本来也没用，只记住了那一次的随机目录。
+启动时刷新规则后会读回来确认，结果（`unchanged` / `updated` / `rewritten` / `not-applied` / `error`）记在 `health` 的 `router_permissions` 里。
+Router 规则末尾的 `browser * allow` 和 `skill browser allow` 不是插件加的，是桌面端内置浏览器给这个会话打开时加的，关掉时再拿走，插件不碰它。
+不想让 Router 用浏览器，就在应用里把这个会话的浏览器关掉。
 
 **但它管不到 MCP 工具。** 如果你在配置里装了带写能力的 MCP server（filesystem、github 之类），
 Router 照样能调，那四条 deny 拦不住——MCP 工具的权限动作按 server 名生成，插件没法通用枚举。

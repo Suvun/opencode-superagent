@@ -1904,8 +1904,8 @@ describe("调度会话读文件不用问人", () => {
     expect(effectOf(LEGACY, "glob", "pastes/*")).toBeUndefined()
     expect(effectOf(rules, "glob", "pastes/*")).toBe("allow")
     expect(rules).toContainEqual({ action: "glob", resource: "notes/*", effect: "allow" })
-    // 通配放行浏览器的那条拿掉：用户全局配置里禁了浏览器，会话上留着它就把全局的禁令盖了。
-    expect(effectOf(rules, "browser", "*")).toBeUndefined()
+    // browser * allow 是桌面端浏览器开关留下的，归开关管，不动。
+    expect(rules).toContainEqual({ action: "browser", resource: "*", effect: "allow" })
     expect(effectOf(rules, "shell", "ls")).toBe("deny")
     expect(host.created).toEqual([])
   })
@@ -2421,6 +2421,48 @@ describe("模型失败自动切换（接在插件上）", () => {
     const health = JSON.parse(await host.call("health", ROUTER)) as { failover: { active: boolean; reason: string } }
     expect(health.failover.active).toBe(false)
     expect(health.failover.reason).toContain("fallbackModels")
+  })
+})
+
+describe("worker 会话打标记，桌面端据此自动标已读", () => {
+  it("派单建的 worker 会话带 superagent 标记", async () => {
+    const host = await boot()
+    const ticket = await delegate(host)
+    expect(host.created.find((c) => c.id === ticket.workerSessionID)?.metadata).toEqual({
+      superagent: { role: "worker", ticket: ticket.id },
+    })
+  })
+
+  it("以前建的 worker 没有标记：重启时补一次，之后不再重复", async () => {
+    const first = await boot()
+    const ticket = await delegate(first)
+    // 模拟「这些 worker 是加标记之前建的」：去掉只补一次的记号。
+    const flag = Object.keys(first.raw).find((key) => key.endsWith("state/worker-tags"))!
+    delete first.raw[flag]
+
+    const second = await boot({ restartOf: first })
+    expect(second.updates).toContainEqual({
+      sessionID: ticket.workerSessionID,
+      metadata: { superagent: { role: "worker", ticket: ticket.id } },
+    })
+
+    const third = await boot({ restartOf: second })
+    expect(third.updates.filter((u) => "metadata" in u)).toEqual([])
+  })
+})
+
+describe("Router 权限刷新的结果在 health 里看得到", () => {
+  it("启动时旧规则被换掉：updated；再启动：unchanged", async () => {
+    const first = await boot({
+      routerUnderProject: "prj_test",
+      routerPermissions: [{ action: "skill", resource: "*", effect: "allow" }],
+    })
+    const health = JSON.parse(await first.call("health", ROUTER)) as { router_permissions: { outcome: string; sessionID: string } }
+    expect(health.router_permissions).toMatchObject({ outcome: "updated", sessionID: ROUTER })
+
+    const second = await boot({ restartOf: first })
+    const again = JSON.parse(await second.call("health", ROUTER)) as { router_permissions: { outcome: string } }
+    expect(again.router_permissions.outcome).toBe("unchanged")
   })
 })
 

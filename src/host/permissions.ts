@@ -15,11 +15,15 @@
  * 其余的维持原样（问人），四个动手的动作照旧 deny。
  */
 
+import { realpathSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
 import type { Ctx } from "./sessions.js"
 import { getPermissionsVersion, savePermissionsVersion } from "./store.js"
 
 /** 规则表每改一次加一。读不到会话现有规则时，靠它判断要不要重写。 */
-export const PERMISSIONS_VERSION = 4
+export const PERMISSIONS_VERSION = 5
 
 export interface PermissionRule {
   readonly action: string
@@ -47,14 +51,41 @@ export function cloneRules(rules: readonly PermissionRule[]): PermissionRule[] {
 const READ_ONLY_ACTIONS = ["read", "glob", "grep", "webfetch", "websearch", "question"] as const
 
 /**
- * 以前的版本写进过会话、现在不该再留着的规则。补规则时顺手拿掉。
- * `browser * allow` 也可能是用户自己在权限框里点出来的，这里分不出来；一律拿掉，
- * 回到用户全局配置说了算的状态——真想让调度会话用浏览器，在全局配置里放行即可。
+ * 桌面端附件的存放处：`<系统临时目录>/opencode/uploads/<每次一个随机目录>/`，在项目目录之外。
+ * 读项目外的文件除了 `read` 还要 `external_directory`；不放行的话，用户给 Router 附一个文件，
+ * Router 一读就弹「访问项目目录之外的文件」。点「始终允许」也没用：只记住了那一次的随机目录。
+ *
+ * 只放行这一个目录，不照抄内置只读 agent 的 `external_directory * allow`：Router 能不问人联网，
+ * 再能不问人读整个磁盘（`~/.ssh` 之类），一段恶意网页就能让它读了再发出去。
+ *
+ * 路径写两种：`os.tmpdir()` 给的 `/var/folders/...` 和它的真实路径 `/private/var/folders/...`
+ * （宿主弹框里显示的是后者）。宿主自己给附加目录写规则时也是两种都写。
  */
-const RETIRED_RULES: readonly PermissionRule[] = [
-  { action: "browser", resource: "*", effect: "allow" },
-  { action: "skill", resource: "*", effect: "allow" },
-]
+export function uploadDirectories(base: string = tmpdir()): string[] {
+  const dirs = [join(base, "opencode", "uploads")]
+  try {
+    dirs.push(join(realpathSync(base), "opencode", "uploads"))
+  } catch {
+    // 临时目录读不到真实路径：只用原样的。
+  }
+  return [...new Set(dirs)]
+}
+
+const UPLOAD_RULES: readonly PermissionRule[] = uploadDirectories().map((dir) => ({
+  action: "external_directory",
+  resource: join(dir, "*"),
+  effect: "allow" as const,
+}))
+
+/**
+ * 以前的版本写进过会话、现在不该再留着的规则。补规则时顺手拿掉。
+ *
+ * `browser * allow` 不在这里：它是桌面端内置浏览器的开关留下的。给某个会话打开浏览器，
+ * 宿主就往这个会话的规则末尾加 `browser * allow` 和 `skill browser allow`，关掉时再拿走；
+ * 判定浏览器权限时宿主又会忽略会话上的这条、只看开关。我们去删它，开关一重连就加回来，
+ * 两边每次启动来回改（2026-12-10 真机上见到）。要不要让 Router 用浏览器，归那个开关管。
+ */
+const RETIRED_RULES: readonly PermissionRule[] = [{ action: "skill", resource: "*", effect: "allow" }]
 
 /**
  * 顺序有意义（后面的盖前面的）：
@@ -67,6 +98,7 @@ export const DISPATCHER_PERMISSIONS: readonly PermissionRule[] = [
   { action: "read", resource: "*.env", effect: "ask" },
   { action: "read", resource: "*.env.*", effect: "ask" },
   { action: "read", resource: "*.env.example", effect: "allow" },
+  ...UPLOAD_RULES,
   { action: "shell", resource: "*", effect: "deny" },
   { action: "edit", resource: "*", effect: "deny" },
   { action: "execute", resource: "*", effect: "deny" },
@@ -132,15 +164,36 @@ export function withDispatcherPermissions(existing: unknown): PermissionRule[] {
  * 读不到（宿主没把规则放在会话信息里）：没法合并，只能整份重写；为了不每次启动都把用户点过的
  * 「始终允许」冲掉，记一个版本号，同一版只写一次。
  */
-export async function refreshDispatcherPermissions(ctx: Ctx, sessionID: string, existing: unknown): Promise<boolean> {
+export type RefreshOutcome =
+  /** 已经是最新的，没动。 */
+  | { readonly outcome: "unchanged" }
+  /** 写了，读回来确认生效了。 */
+  | { readonly outcome: "updated" }
+  /** 宿主不给现有规则，按版本号整份重写了（读回来也看不到，没法确认）。 */
+  | { readonly outcome: "rewritten" }
+  /** 写了，但读回来还是旧的：宿主没接受，或者又被别的东西改回去了。附上读回来的规则。 */
+  | { readonly outcome: "not-applied"; readonly found: readonly string[] }
+
+const describeRules = (rules: unknown): string[] =>
+  (Array.isArray(rules) ? rules : []).filter(isRule).map((rule) => `${rule.action} ${rule.resource} ${rule.effect}`)
+
+/**
+ * 写完之后再读一次确认。真实宿主上见过「启动时该更新却一直没变」的情况（2026-12-10），
+ * 插件的日志又不落盘，所以结果要能从 health 里看到，而不是只信 update 没抛错。
+ */
+export async function refreshDispatcherPermissions(ctx: Ctx, sessionID: string, existing: unknown): Promise<RefreshOutcome> {
   const have = (existing as { permissions?: unknown } | null)?.permissions
   if (Array.isArray(have)) {
-    if (hasDispatcherPermissions(have)) return false
+    if (hasDispatcherPermissions(have)) return { outcome: "unchanged" }
     await ctx.session.update({ sessionID: sessionID as never, permissions: withDispatcherPermissions(have) as never })
-    return true
+    const after = (await ctx.session.get({ sessionID: sessionID as never })) as { permissions?: unknown }
+    if (Array.isArray(after.permissions) && !hasDispatcherPermissions(after.permissions)) {
+      return { outcome: "not-applied", found: describeRules(after.permissions) }
+    }
+    return { outcome: "updated" }
   }
-  if ((await getPermissionsVersion(ctx.storage, sessionID)) === PERMISSIONS_VERSION) return false
+  if ((await getPermissionsVersion(ctx.storage, sessionID)) === PERMISSIONS_VERSION) return { outcome: "unchanged" }
   await ctx.session.update({ sessionID: sessionID as never, permissions: cloneRules(DISPATCHER_PERMISSIONS) as never })
   await savePermissionsVersion(ctx.storage, sessionID, PERMISSIONS_VERSION)
-  return true
+  return { outcome: "rewritten" }
 }

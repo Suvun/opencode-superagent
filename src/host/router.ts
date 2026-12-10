@@ -31,6 +31,9 @@ import {
 } from "./store.js"
 
 export const ROUTER_TITLE = "⚡ Super Router"
+
+/** 最近一次启动时 Router 权限规则的检查结果，health 里展示。 */
+export const ROUTER_PERMISSIONS_KEY = "state/router-permissions"
 /** 被换下来的 Router 改成这个标题，免得界面里有两个一模一样的。 */
 export const RETIRED_ROUTER_TITLE = "⚡ Super Router（已停用）"
 
@@ -107,9 +110,15 @@ export async function ensureRouter(ctx: Ctx, options: EnsureRouterOptions = {}):
       await ctx.session.switchAgent({ sessionID: id as never, agent: ROUTER_AGENT_ID as never }).catch(() => {})
       await rehomeRouter(ctx, id, existing).catch(() => {})
       // 旧版本建的 Router 身上只有 deny，读个文件都要问人：补上只读的放行。失败不影响它继续当 Router。
-      await refreshDispatcherPermissions(ctx, id, existing).catch((error) => {
-        console.error("[superagent] 没能更新 Router 的权限规则：", error instanceof Error ? error.message : String(error))
-      })
+      // 结果落盘，health 里看得到：插件的日志在真实宿主上不落盘，出了问题没处查。
+      const result = await refreshDispatcherPermissions(ctx, id, existing).catch((error: unknown) => ({
+        outcome: "error" as const,
+        error: error instanceof Error ? error.message : String(error),
+      }))
+      await ctx.storage.set(ROUTER_PERMISSIONS_KEY, { at: Date.now(), sessionID: id, ...result } as never).catch(() => {})
+      if (result.outcome === "error" || result.outcome === "not-applied") {
+        console.error("[superagent] 没能更新 Router 的权限规则：", JSON.stringify(result))
+      }
       if (model) {
         // Keep the Router on the cheap model across restarts.
         await ctx.session.switchModel({ sessionID: id as never, model: model as never }).catch(() => {})

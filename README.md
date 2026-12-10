@@ -225,6 +225,12 @@ So the plugin also wraps the host's built-in tools such as `shell`/`edit`/`write
 or the session is the current or a replaced Router or Watchdog, it returns a rejection and does not run the tool. If the check itself errors, the call is let through (the permission rules are still the first line).
 The `dispatcher_guard` field of `superagent_health` lists which tools were actually wrapped. Verified on a real host on 2026-12-10: a subagent call started by the model is rejected, and the rejection reason reaches the model.
 
+**No unread dot on worker sessions.**
+You only talk to the Router, and the Router relays what workers report, so nobody needs to open a worker session. When the plugin creates a worker it tags the session metadata with
+`superagent: {role: "worker"}`; the desktop half (the GUI bundle that also carries the sidebar panel, running in the app's main process) marks tagged sessions as viewed whenever they go idle,
+and clears leftover dots at startup. The server plugin API has no "mark viewed" call, so only the desktop half can do this: **it works only when installed as a package** (see "Sidebar panel");
+a git install has no GUI bundle and the dots stay. Workers created before the tag existed are tagged once when the plugin starts.
+
 **Delivery is a persistent queue, not a single call.**
 `report` / `tell` / recovery messages are first written to disk as an Effect, then a queue that runs every 2 seconds actually delivers them into the session. Failures are retried with backoff 2s→4s→8s→16s→60s,
 and given up after 5 attempts. Given-up ones are **not deleted**; they stay in storage for `superagent_health` to show. While paused, the queue holds: nothing is delivered and nothing is lost.
@@ -274,6 +280,14 @@ Now the Router and the Watchdog share one rule set (`src/host/permissions.ts`): 
 and their "no rule matched, so ask a person" behavior happens to be a safeguard. Router sessions created by older versions get the new rules added at startup;
 rules others added to the session (the "always allow" you clicked) are kept, and our deny rules go last.
 "Later rules override earlier ones" is inferred from the built-in agent rule table, **not verified separately on a real host**.
+
+Files you attach in the desktop app are stored outside the project, under `<system temp>/opencode/uploads/<random id>/`, so reading one needs `external_directory`
+on top of `read`. The Router is allowed exactly that folder, nothing else outside the project: it can browse the web without asking, so letting it also read anywhere on disk
+(`~/.ssh` and the like) would let a hostile web page make it read a secret and send it out. Clicking "always allow" on that prompt would not have helped anyway,
+since it only remembers that one random folder.
+The startup refresh reads the rules back and records the result (`unchanged` / `updated` / `rewritten` / `not-applied` / `error`) as `router_permissions` in `health`.
+`browser * allow` and `skill browser allow` at the end of a Router's rules come from the desktop app's built-in browser switch for that session, not from us;
+the app adds and removes them, so the plugin leaves them alone. If you don't want the Router using the browser, turn the browser off for that session in the app.
 
 **But it does not cover MCP tools.** If you installed MCP servers with write capabilities in your config (filesystem, github and the like),
 the Router can still call them, and those four deny rules do not stop it — the permission actions of MCP tools are generated from the server name, and the plugin cannot enumerate them generically.
