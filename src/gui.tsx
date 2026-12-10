@@ -6,7 +6,8 @@
  * 因为 GUI 运行在桌面窗口里，拿不到服务端插件的存储。
  */
 import { Command, Panel, Plugin, TitlebarItem, type PanelTab } from "@opencode/plugin/gui"
-import { createResource, createSignal, For, onCleanup, onMount, Show } from "solid-js"
+import { createSignal, For, onCleanup, Show } from "solid-js"
+import { createStore, reconcile } from "solid-js/store"
 
 import { DEFAULT_PORT } from "./core/port.js"
 import { routerEntry, routerLabel } from "./gui-router.js"
@@ -142,15 +143,42 @@ function EffectList(props: { effects: EffectView[]; empty: string }) {
   )
 }
 
-function TicketDetailView(props: { id: string; base: string; onBack: () => void }) {
-  const [detail, { refetch }] = createResource(
-    () => props.id,
-    (id) => getJSON<TicketDetail>("/api/ticket/" + encodeURIComponent(id), props.base),
-  )
+/**
+ * 定时拉一份数据，给面板用。
+ *
+ * 不用 createResource：资源每次 refetch 都会重新进入 loading，宿主外层的 Suspense 随之退回
+ * fallback——整个会话区域先变空再画回来，每隔两三秒闪一下（2026-12-10 真机上见到）。
+ * 这里只在新数据到了之后替换，并按 id 合并（reconcile），没变的行连 DOM 都不动。
+ */
+function createPoll<T extends object>(fetcher: () => Promise<T>, intervalMs: number) {
+  const [state, setState] = createStore<{ value?: T }>({})
+  const [failed, setFailed] = createSignal(false)
+  let alive = true
+  const run = async (): Promise<void> => {
+    try {
+      const value = await fetcher()
+      if (!alive) return
+      setState("value", reconcile(value as never, { key: "id" }) as never)
+      setFailed(false)
+    } catch {
+      if (alive) setFailed(true)
+    }
+  }
+  void run()
+  const timer = setInterval(() => void run(), intervalMs)
+  onCleanup(() => {
+    alive = false
+    clearInterval(timer)
+  })
+  return { value: (): T | undefined => state.value as T | undefined, failed }
+}
 
-  onMount(() => {
-    const timer = setInterval(() => void refetch(), 3000)
-    onCleanup(() => clearInterval(timer))
+function TicketDetailView(props: { id: string; base: string; onBack: () => void }) {
+  const poll = createPoll(() => getJSON<TicketDetail>("/api/ticket/" + encodeURIComponent(props.id), props.base), 3000)
+  const detail = Object.assign(() => poll.value(), {
+    get error() {
+      return poll.failed()
+    },
   })
 
   return (
@@ -224,19 +252,20 @@ function TicketDetailView(props: { id: string; base: string; onBack: () => void 
 function Board() {
   const base = () => BASE_URL
   const [selected, setSelected] = createSignal<string | null>(null)
-  const [board, { refetch }] = createResource(() => getJSON<BoardData>("/api/board", base()))
-  const [dead, { refetch: refetchDead }] = createResource(() =>
-    getJSON<{ dead: EffectView[] }>("/api/dead", base()),
-  )
-  const [showDead, setShowDead] = createSignal(false)
-
-  onMount(() => {
-    const timer = setInterval(() => {
-      void refetch()
-      void refetchDead()
-    }, 2500)
-    onCleanup(() => clearInterval(timer))
+  const boardPoll = createPoll(() => getJSON<BoardData>("/api/board", base()), 2500)
+  const deadPoll = createPoll(() => getJSON<{ dead: EffectView[] }>("/api/dead", base()), 2500)
+  // 保持原来 resource 的读法：board() 取值，board.error 表示读失败。
+  const board = Object.assign(() => boardPoll.value(), {
+    get error() {
+      return boardPoll.failed()
+    },
   })
+  const dead = Object.assign(() => deadPoll.value(), {
+    get error() {
+      return deadPoll.failed()
+    },
+  })
+  const [showDead, setShowDead] = createSignal(false)
 
   return (
     <Show
