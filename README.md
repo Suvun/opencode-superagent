@@ -1,21 +1,33 @@
 # opencode-superagent
 
-OpenCode 上的 Router/Worker 骨架：一个只派单不干活的 Router，每个任务一个独立 worker 会话。
+**OpenCode 上的 super-agent。** 你只和一个 Router 说话：它不亲自动手，只把你的原话派成工单，
+每张工单交给一个独立的 worker 会话去做，做完由 worker 汇报、Router 转述给你。
 
-灵感来自 DeepSeek Harness 团队的《Super-agent 设计探索》。这里实现的是它的**双层架构 + 工单生命周期 + 可靠投递**，
-其余（事件源、主动、存算分离、跨设备）都在 [BACKLOG.md](./BACKLOG.md) 里排队。
+按 DeepSeek Harness 团队《Super-agent 设计探索》的核心做的，只取最要紧的三条：
+
+1. **Router 只派单，不干活。** worker 的上下文互相隔离，只向 Router 汇报，Router 的上下文不会被干活的细节撑爆。
+   这一条不只靠提示词：Router / Watchdog 调动手的工具（shell、edit、subagent……）会在工具层直接被拒绝。
+2. **异步、可插话。** 派单立刻返回，不等 worker 做完；做的过程中随时可以补话（`tell`）或叫停（`stop_ticket`）。
+3. **状态在会话之外。** 工单和待投递的消息都落盘，投递失败按退避重试；插件或后台重启后，没做完的工单会自动续上。
+
+围绕这三条补上的：Watchdog 盯住卡住、停住、投不出去的工单；提供商连不上时自动给 worker / Router / Watchdog 换模型；
+本地 HTTP 事件入口和只读面板。论文里的其余部分（IM 入口、主动推送、存算分离、跨设备）没做，记在 [BACKLOG.md](./BACKLOG.md)。
 
 ## 安装
 
-还没发到 npm。两种装法：
+还没发到 npm。建议**按项目装**：写在要用它的项目自己的 `opencode.json` 里。
+它会在每个装了它的目录里建一个 Router 会话、起一个本地端口，装进全局配置等于每个项目都有一份；
+也因此 `opencode plugin list` 只在这些项目里列出它。两种装法：
 
-```sh
-# 从 git 装（推荐）
-opencode plugin add github:starCarlos/opencode-superagent
+```jsonc
+// 项目的 opencode.json：从 git 装（推荐）
+{ "plugins": ["github:starCarlos/opencode-superagent#main"] }
 
-# 本地开发：在 opencode.json 里指向仓库根目录
+// 本地开发：指向仓库根目录
 { "plugins": ["./"] }
 ```
+
+`opencode plugin add github:starCarlos/opencode-superagent` 也能装，但它写进的是全局配置。
 
 ## 怎么用
 
