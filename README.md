@@ -114,6 +114,7 @@ If your config still has them, nothing breaks: the log gives a warning at startu
 | `superagent_router` | All but workers | View, create or replace the Router session (`status` / `new` / `adopt`); the Watchdog can only use `status` |
 | `superagent_worker_trace` | All but workers | Summary of a ticket's worker's last few messages (8 by default, at most 20, first 300 characters of each body), plus whether it is now idle/busy/retry and for how long |
 | `superagent_escalate` | Watchdog only | Move an unfinished ticket to `attention` and wake the current Router, with the reason attached |
+| `superagent_session_read` | Everyone | Read a session referenced with `@session:<id>`. Workers page through its content, and only for sessions their own ticket references; the Router and Watchdog get a summary only (title, directory, message count) |
 
 Tools are registered globally; the host does not hand them out by role. The five tools marked Router in the "Used by" column are always rejected when a worker session calls them
 (workers are recognized by session id). Otherwise a worker could pause scheduling, stop other tickets, or push messages into other workers.
@@ -200,7 +201,7 @@ if it is not worth doing, it explains the skip in one sentence. The same event c
 This is only a small first step toward "subscribe and pass-through": later events **still go through the Router**; there is no thread → session pass-through.
 
 **The plugin runs `setup` only once, when the server process starts.** So after the first install, or after changing the plugin code, you must restart the OpenCode
-server/app before the panel and event intake appear; restarting only the conversation is not enough. When the service is not started, the 12 tools still work; there is just no panel.
+server/app before the panel and event intake appear; restarting only the conversation is not enough. When the service is not started, the 14 tools still work; there is just no panel.
 
 **Security boundary**: by default it binds only to `127.0.0.1`, with no authentication. Do not expose it directly to the internet. To receive GitHub webhooks, have
 `gh webhook forward` or an internal reverse proxy forward them in.
@@ -423,7 +424,7 @@ src/
 │   ├── server.ts   Local HTTP: /trigger, /, /api/board, /health
 │   └── models.ts   `provider/model` parsing
 ├── prompts.ts      Prompts for the Router, workers and Watchdog
-└── index.ts        Registers the agents, the 12 tools and the `/super-router` command
+└── index.ts        Registers the agents, the 14 tools and the `/super-router` command
 ```
 
 `core/` does not import `host/` and does no I/O. To switch to another host later, this is where to cut.

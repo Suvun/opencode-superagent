@@ -2,6 +2,7 @@
  * Pure ticket transitions: no I/O, no host API. Every function takes what it
  * needs and returns new values, so the rules are testable without OpenCode.
  */
+import type { SessionReference } from "./references.js"
 import {
   isTerminal,
   MAX_INPUTS,
@@ -36,6 +37,7 @@ export interface OpenTicketInput {
   readonly note?: string
   readonly origin?: TicketOrigin
   readonly project?: string
+  readonly references?: readonly SessionReference[]
 }
 
 export function openTicket(input: OpenTicketInput): Ticket {
@@ -48,6 +50,7 @@ export function openTicket(input: OpenTicketInput): Ticket {
     parentSessionID: input.parentSessionID,
     workerSessionID: input.workerSessionID,
     ...(input.project ? { project: input.project } : {}),
+    ...(input.references && input.references.length > 0 ? { references: input.references } : {}),
     state: "open",
     createdAt: input.now,
     updatedAt: input.now,

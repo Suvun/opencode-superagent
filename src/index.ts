@@ -44,6 +44,8 @@ import { cloneRules, DISPATCHER_PERMISSIONS } from "./host/permissions.js"
 import { globalContext } from "./host/scope.js"
 import { joinGlobal, leaderDirectory } from "./host/global.js"
 import { chooseProject, isProjectDirectory, listProjects, rememberProject, type KnownProject } from "./host/projects.js"
+import { commonDirectory, mergeReferences, pageText, peekText } from "./core/references.js"
+import { countMessages, readSessionPage, resolveSessionRef, resolveSessionRefs } from "./host/references.js"
 import type { ModelRef } from "./host/models.js"
 import {
   DEFAULT_FAILOVER_ATTEMPTS,
@@ -540,7 +542,18 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
           return json("调度已暂停，先 superagent_pause({paused:false}) 恢复。")
         }
 
-        const project = chooseProject(typeof args.project === "string" ? args.project : "", await knownProjects(ctx.storage, config.home))
+        // 用户在输入框里 @ 了别的会话：消息里只有一个 `@session:<id>` 记号，内容并没有跟进来。
+        // 在这里把它认出来、查出是哪个会话，记到工单上，worker 才读得到（见 core/references.ts）。
+        // 只认用户当面说的话：外部事件的正文是别人写的，不能让一段外来文字指定 worker 去读哪个会话。
+        const refs = triggerID ? { resolved: [], missing: [] } : await resolveSessionRefs(ctx, request)
+
+        // 没说项目、而引用的会话都在同一个项目里：就是那个项目，不用再问用户「它在哪」。
+        // 用户主目录、Router 的家目录不算项目，引用落在那里时不拿它定项目。
+        const wanted = typeof args.project === "string" ? args.project.trim() : ""
+        const hinted = wanted
+          ? undefined
+          : commonDirectory(refs.resolved.filter((ref) => ref.directory && isProjectDirectory(ref.directory, config.home)))
+        const project = chooseProject(wanted || hinted || "", await knownProjects(ctx.storage, config.home))
         if (!project.ok) return json(project.reason)
 
         const running = (await openTickets(ctx.storage)).filter((t) => t.state === "open")
@@ -576,6 +589,7 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
                 request,
                 ...(note ? { note } : {}),
                 ...(origin ? { origin: { source: origin.source, threadKey: origin.threadKey, ...(from ? { from } : {}) } } : {}),
+                ...(refs.resolved.length > 0 ? { references: refs.resolved } : {}),
               }),
               agent,
               ...(workerModel ? { model: workerModel } : {}),
@@ -596,6 +610,7 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
             project: project.directory,
             ...(note ? { note } : {}),
             ...(origin ? { origin } : {}),
+            ...(refs.resolved.length > 0 ? { references: refs.resolved } : {}),
           })
           try {
             await saveTicket(ctx.storage, ticket)
@@ -611,6 +626,13 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
 
           return json(
             `已派单 ${ticketID}「${title}」到 ${project.directory}，worker 会话 ${workerSessionID}。它跑完或要拍板时会回报。` +
+              (refs.resolved.length > 0
+                ? `请求里引用的会话 worker 可以读到：${refs.resolved.map((ref) => `${ref.id}「${ref.title || "无标题"}」`).join("、")}。`
+                : "") +
+              (hinted ? "项目是按被引用会话所在的目录定的。" : "") +
+              (refs.missing.length > 0
+                ? `这些引用查不到对应的会话，worker 读不了：${refs.missing.join("、")}——跟用户确认一下是不是 @ 错了。`
+                : "") +
               (ignoredRequest ? "注意：用了 trigger_id，worker 收到的是事件原文，你写的 request 没有采用；要补背景用 note。" : ""),
           )
         } finally {
@@ -769,7 +791,15 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
         const ended = isTerminal(ticket.state) ? ticket.state : undefined
         // 答复了 question，工单不该继续显示「待人拍板」；否则 health 一直报需要人，重启也不续跑。
         const resumed = reopenForInput(ticket, now)
-        await saveTicket(ctx.storage, withInput(resumed, { at: now, text: message, from: fromWatchdog ? "watchdog" : "router", urgent: true }))
+        // 补话里新 @ 的会话也记到工单上，worker 才读得到。Watchdog 的话不算：点名读哪个会话是用户的事。
+        const added = fromWatchdog ? { resolved: [], missing: [] } : await resolveSessionRefs(ctx, message)
+        const withNote = withInput(resumed, { at: now, text: message, from: fromWatchdog ? "watchdog" : "router", urgent: true })
+        await saveTicket(
+          ctx.storage,
+          added.resolved.length > 0
+            ? { ...withNote, references: mergeReferences(withNote.references, added.resolved) }
+            : withNote,
+        )
         await enqueue(
           ctx.storage,
           newEffect({
@@ -782,7 +812,10 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
               (ended
                 ? `（这个任务之前已经结束：${ended}。现在有后续，在之前的基础上接着做，做完再用 superagent_report 汇报一次。）\n`
                 : "") +
-              message,
+              message +
+              (added.resolved.length > 0
+                ? `\n（这条补充引用了会话 ${added.resolved.map((ref) => `${ref.id}「${ref.title || "无标题"}」`).join("、")}，用 superagent_session_read 读。）`
+                : ""),
             now,
             ticketID: id,
             // 必须 steer：queue 要等 worker 整个回合结束才送到，那时它多半已经汇报完了，
@@ -921,6 +954,71 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
           return json("action 必须是 status / new / adopt。")
         }
         return json(await manageRouter(ctx, config, runtime, { action: args.action, caller, ...(target ? { target } : {}) }))
+      },
+    })
+
+    editor.add({
+      name: "session_read",
+      description:
+        "读一个被 @session:<id> 引用的会话。worker 调用：分页返回内容，只能读自己这张工单引用过的会话。" +
+        "Router / Watchdog 调用：只返回摘要（标题、所在目录、消息数），不给正文。",
+      options: { namespace: "superagent" },
+      input: {
+        type: "object",
+        properties: {
+          session_id: { type: "string", description: "会话 id，就是 @session: 后面那串" },
+          offset: { type: "number", description: "从第几条消息开始，从 0 数；默认 0" },
+          limit: { type: "number", description: "这一页读几条，默认 12，最多 40" },
+          chars: { type: "number", description: "每条消息最多给多少字，默认 1500，最多 8000" },
+        },
+        required: ["session_id"],
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        const args = input as { session_id?: unknown; offset?: unknown; limit?: unknown; chars?: unknown }
+        // 模型有时会把 @session: 前缀一起抄过来。
+        const id = String(args.session_id ?? "").trim().replace(/^@?session:/, "")
+        if (!id) return json("缺少 session_id。")
+
+        const caller = context.sessionID as string
+        const own = await findByWorkerSession(ctx.storage, caller)
+
+        if (!own) {
+          // 调度会话只拿摘要。它是常驻的，读进来的正文之后每一轮都要带着；
+          // 「那个会话里说的对不对」也不该由它判断——那是 worker 读了全文之后的事。
+          const ref = await resolveSessionRef(ctx, id)
+          if (!ref) return json(`没有会话 ${id}。跟用户确认一下是不是 @ 错了。`)
+          let messages = 0
+          try {
+            messages = await countMessages(ctx, id)
+          } catch {
+            // 数不出来不影响它派单。
+          }
+          return json(peekText(ref, messages))
+        }
+
+        // worker 的权限是全开的，但「读谁的对话」得是用户点了名的：只认记在这张工单上的引用。
+        const ref = (own.references ?? []).find((candidate) => candidate.id === id)
+        if (!ref) {
+          const known = (own.references ?? []).map((candidate) => candidate.id)
+          return json(
+            `工单 ${own.id} 没有引用会话 ${id}，不能读。` +
+              (known.length > 0 ? `这张工单引用的是：${known.join("、")}。` : "这张工单没有引用任何会话。") +
+              "确实需要的话，用 superagent_report 报 question，让用户在补充里 @ 它。",
+          )
+        }
+        const number = (value: unknown): number | undefined =>
+          typeof value === "number" && Number.isFinite(value) ? value : undefined
+        try {
+          const page = await readSessionPage(ctx, id, {
+            ...(number(args.offset) !== undefined ? { offset: number(args.offset)! } : {}),
+            ...(number(args.limit) !== undefined ? { limit: number(args.limit)! } : {}),
+            ...(number(args.chars) !== undefined ? { chars: number(args.chars)! } : {}),
+          })
+          return json(pageText(ref, page))
+        } catch (error) {
+          return json(`读不到会话 ${id}：${error instanceof Error ? error.message : String(error)}`)
+        }
       },
     })
 

@@ -114,6 +114,7 @@ Router 会话里就没有调度工具。也不要在项目的 `opencode.json` �
 | `superagent_router` | 除 worker 外 | 查看、新建或更换 Router 会话（`status` / `new` / `adopt`）；Watchdog 只能 `status` |
 | `superagent_worker_trace` | 除 worker 外 | 一张工单的 worker 最近几条消息的摘要（默认 8 条、最多 20，每条正文前 300 字），加上它现在是 idle/busy/retry、持续多久 |
 | `superagent_escalate` | 只有 Watchdog | 把一张没结束的工单拉到 `attention` 并叫醒现在的 Router，附上原因 |
+| `superagent_session_read` | 都能用 | 读一个被 `@session:<id>` 引用的会话。worker 分页读内容，且只能读自己工单引用过的；Router / Watchdog 只拿到摘要（标题、所在目录、消息数） |
 
 工具是全局注册的，宿主不按角色分发。「谁用」一列标 Router 的五个，worker 会话调用时一律被拒
 （按会话 id 认出是不是 worker），否则 worker 可以暂停调度、停掉别人的工单、往别的 worker 里塞话。
@@ -200,7 +201,7 @@ Router 自己判断：说的是已有工单那件事，就 `tell` 过去；是�
 这只是「订阅与直通」的前置一小步：后续事件**仍然经过 Router**，没有 thread → 会话的直通。
 
 **插件只在服务进程启动时跑一次 `setup`。** 所以第一次装、或者改了插件代码之后，要重启 OpenCode
-服务/应用，面板和事件入口才会出现；只重启对话不行。没起服务时 12 个工具照常可用，只是没有面板。
+服务/应用，面板和事件入口才会出现；只重启对话不行。没起服务时 14 个工具照常可用，只是没有面板。
 
 **安全边界**：默认只绑 `127.0.0.1`，没有鉴权。不要直接暴露到公网；要接 GitHub webhook 就让
 `gh webhook forward` 或内网反向代理转发过来。
@@ -380,6 +381,21 @@ Watchdog 和 Router 一样 deny `shell` / `edit` / `execute` / `subagent`，只�
 **未在真实宿主验证**：斜杠命令的注册（`ctx.command.transform`）、给已有会话改权限（`session.update({permissions})`）、
 以及命令结果以 synthetic 消息写回会话后在界面里的样子。
 
+**@ 一个会话：引用随工单带给 worker。**
+在输入框里 `@` 另一个会话时，宿主放进消息的只是一个 `@session:<id>` 文本记号，那个会话的内容并没有跟进来。
+以前 Router 收到这种消息只能回答「那个会话我看不到」，再反问它在哪个项目（实际遇到过）。现在分两层处理：
+
+- **派单时由插件解析。** `delegate` 认出请求里的 `@session:<id>`，查出是哪个会话、在哪个目录，记到工单的 `references` 上，
+  并写进派单说明。没填 `project`、而引用的会话都在同一个项目里时，工单直接派到那个项目，不用再问用户。
+  `tell` 的补话里新 `@` 的会话同样会记上。
+- **worker 读全文，Router 只看摘要。** `superagent_session_read` 对 worker 分页返回内容（每条消息默认截到 1500 字，可调），
+  对 Router / Watchdog 只返回标题、所在目录和消息数。Router 是常驻会话，读进来的正文之后每一轮都要带着；
+  「那个会话里说的对不对」也该由 worker 读了全文之后判断。
+
+两条限制：worker 只能读**自己这张工单引用过**的会话——它的权限是全开的，但读谁的对话得是用户点了名的；
+外部事件正文里的 `@session` 不认，不能让一段外来文字指定 worker 去读哪个会话。
+**未在真实宿主验证**：`session.context` 返回的消息形状（摘要函数认不出时退回 JSON 截断）、模型是否照提示词把引用原样留在 `request` 里。
+
 **Router 转交原话，不改写。**
 `delegate` 的 `request` 放用户原话（几轮才说清的就按先后拼起来），提示词明确不让 Router 拆步骤、定方案、
 写验收标准——那是 worker 的活，它的模型更强、看得到代码。确实要补背景用可选的 `note`：只写归属和用户明确说过的限制，
@@ -422,7 +438,7 @@ src/
 │   ├── server.ts   本地 HTTP：/trigger、/、/api/board、/health
 │   └── models.ts   `provider/model` 解析
 ├── prompts.ts      Router、worker、Watchdog 的提示词
-└── index.ts        注册 agent、12 个工具与 `/super-router` 命令
+└── index.ts        注册 agent、14 个工具与 `/super-router` 命令
 ```
 
 `core/` 不 import `host/`，也不做 I/O。以后要换宿主，切这一刀。

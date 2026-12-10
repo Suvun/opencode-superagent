@@ -3,6 +3,8 @@
  * another host unchanged.
  */
 
+import type { SessionReference } from "./references.js"
+
 export type TicketState =
   /** 已派单，worker 在跑 */
   | "open"
@@ -60,6 +62,11 @@ export interface Ticket {
   readonly workerSessionID: string
   /** worker 在哪个项目目录里干活。全局 Router 之前建的工单没有这一项。 */
   readonly project?: string
+  /**
+   * 请求里用 `@session:<id>` 引用的会话。worker 只能读这里列出的会话——
+   * 它拿到的是完整权限，但「读谁的对话」得是用户点了名的。
+   */
+  readonly references?: readonly SessionReference[]
   readonly state: TicketState
   readonly createdAt: number
   readonly updatedAt: number
