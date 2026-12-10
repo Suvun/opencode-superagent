@@ -11,6 +11,7 @@
 import { Plugin } from "@opencode/plugin"
 
 import { isDead, newEffect, revive, stats } from "./core/effects.js"
+import { parseTrigger } from "./core/source.js"
 import { spill } from "./core/spill.js"
 import {
   applyReport,
@@ -30,6 +31,8 @@ import { parseModelRef, type ModelRef } from "./host/models.js"
 import { enqueue, startQueue } from "./host/queue.js"
 import { recoverTickets } from "./host/recover.js"
 import { ensureRouter, ROUTER_TITLE } from "./host/router.js"
+import { startServer, type StartedServer } from "./host/server.js"
+import { intake } from "./host/trigger.js"
 import { notifyQuietly, spawnWorker, wake, type Ctx } from "./host/sessions.js"
 import {
   findByWorkerSession,
@@ -37,6 +40,7 @@ import {
   isPaused,
   listEffects,
   listTickets,
+  listReceipts,
   openTickets,
   removeEffect,
   saveTicket,
@@ -50,6 +54,7 @@ const DEFAULT_WORKER_AGENT = "build"
 let pendingDispatch = 0
 const DEFAULT_MAX_WORKERS = 4
 const DEFAULT_REPORT_LIMIT = 1_200
+const DEFAULT_PORT = 7_419
 
 interface Config {
   /** 便宜模型：Router 只做分派和转述 */
@@ -60,6 +65,9 @@ interface Config {
   readonly maxWorkers: number
   /** 汇报投递给 Router 时的正文上限，超出部分截断 */
   readonly reportLimit: number
+  /** 本地 HTTP 服务的端口；0 表示不起服务 */
+  readonly port: number
+  readonly host: string
 }
 
 function positiveInt(value: unknown, fallback: number): number {
@@ -72,6 +80,8 @@ function readConfig(ctx: Ctx): Config {
     workerModel: parseModelRef(ctx.options.workerModel),
     maxWorkers: positiveInt(ctx.options.maxWorkers, DEFAULT_MAX_WORKERS),
     reportLimit: positiveInt(ctx.options.reportLimit, DEFAULT_REPORT_LIMIT),
+    port: typeof ctx.options.port === "number" && ctx.options.port >= 0 ? Math.floor(ctx.options.port) : DEFAULT_PORT,
+    host: typeof ctx.options.host === "string" && ctx.options.host ? ctx.options.host : "127.0.0.1",
   }
 }
 
@@ -456,9 +466,10 @@ export default Plugin.define({
     await registerRouterAgent(ctx)
     await registerTools(ctx, config)
 
-    // 固定 id 的 Router 会话：有就复用，没有就建。用户在会话列表里永远能看到它。
+    // 固定 id 的 Router 会话：有就复用，没有就建。
+    let routerSessionID: string | undefined
     try {
-      await ensureRouter(ctx, { model: config.routerModel })
+      routerSessionID = await ensureRouter(ctx, { model: config.routerModel })
     } catch (error) {
       console.error(`[superagent] 无法创建 ${ROUTER_TITLE} 会话：`, error)
     }
@@ -475,8 +486,55 @@ export default Plugin.define({
       console.error("[superagent] 恢复中断的工单时出错：", error)
     }
 
+    // 事件入口 + 只读面板。没有 Router 就不起，否则进来的事件投不出去。
+    let server: StartedServer | undefined
+    if (config.port > 0 && routerSessionID) {
+      const router = routerSessionID
+      try {
+        server = await startServer({
+          port: config.port,
+          host: config.host,
+          board: async () => {
+            const tickets = await listTickets(ctx.storage)
+            const effects = await listEffects(ctx.storage)
+            const queue = stats(effects)
+            const receipts = await listReceipts(ctx.storage)
+            return {
+              paused: await isPaused(ctx.storage),
+              tickets: tickets.slice(0, 50).map((t) => ({
+                id: t.id,
+                title: t.title,
+                state: t.state,
+                updatedAt: t.updatedAt,
+                needsPerson: needsPerson(t.state),
+              })),
+              queue: { pending: queue.pending, dead: queue.dead },
+              receipts: receipts.slice(0, 30).map((r) => ({
+                at: r.at,
+                title: r.title,
+                source: r.source,
+                accepted: r.accepted,
+                reason: r.reason,
+              })),
+            }
+          },
+          onTrigger: async (payload) => {
+            const parsed = parseTrigger(payload, Date.now())
+            if (!parsed.ok) return { status: "rejected", reason: parsed.error }
+            const result = await intake(ctx, parsed.trigger, router)
+            return { status: result.status, reason: result.reason }
+          },
+        })
+        console.log(`[superagent] 事件入口与面板：${server.url}`)
+      } catch (error) {
+        // 端口被占之类不该拖垮插件，工具仍然可用。
+        console.error(`[superagent] 端口 ${config.port} 起服务失败：`, error)
+      }
+    }
+
     return async () => {
       stopQueue()
+      await server?.close().catch(() => {})
     }
   },
 })

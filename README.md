@@ -51,6 +51,8 @@ Router 会话的 id 由工作区目录哈希派生（`ses_superagent_router_<has
 | `workerModel` | 宿主默认 | worker 用强模型，这一层决定产出质量 |
 | `maxWorkers` | 4 | 同时最多几个任务在跑；满了 `delegate` 会拒绝并列出占用者 |
 | `reportLimit` | 1200 | 汇报投给 Router 时的正文上限，超出截断，全文留在工单里 |
+| `port` | 7419 | 本地 HTTP 服务端口（事件入口 + 面板）；`0` 表示不起 |
+| `host` | `127.0.0.1` | 监听地址。**默认只听本机**，改成 `0.0.0.0` 前先想清楚 |
 
 ## 工具
 
@@ -65,6 +67,45 @@ Router 会话的 id 由工作区目录哈希派生（`ses_superagent_router_<has
 | `superagent_health` | Router | 并发占用、队列积压、失败投递、是否需要人 |
 | `superagent_retry_dead` | Router | 重发 5 次后放弃的投递 |
 | `superagent_report` | worker | 汇报，四种状态 |
+
+## 事件入口与面板
+
+插件在本地起一个小服务（`node:http`，无第三方依赖），同时充当外部事件入口和只读面板。
+
+```sh
+# 投一条外部事件
+curl -s localhost:7419/trigger -H 'content-type: application/json' -d '{
+  "id": "gh-pr-42-c1",
+  "source": "github",
+  "thread": "pr-42",
+  "title": "PR 42 有新的 review 意见",
+  "body": "有人指出重试逻辑会把重复请求当成新订单，建议在插入前加唯一约束。",
+  "from": "alice",
+  "hint": "request"
+}'
+# → {"status":"accepted","reason":"来源标记为请求"}
+
+# 看板
+open http://127.0.0.1:7419/
+
+# 机器可读
+curl -s localhost:7419/api/board
+```
+
+字段只有 `body` 必填。`id` 缺省时按来源 + 正文指纹生成，`thread` 缺省等于 `id`，
+`source` 取值 `http`/`github`/`im`/`manual`，`hint` 取 `request`（来源确认是请求）或 `noise`（已知噪音）。
+
+准入是两级：程序层先挡空内容、`hint: "noise"`、短于 8 字的内容；**拿不准的一律放行交给模型**——
+反过来只放明确请求会漏掉真正的活。同一条事件（同 source + 同 id）只处理一次，回执保留 7 天。
+
+事件投给 Router 后它自己判断：值得做就 `delegate`，不值得就用一句话说明跳过。提示词里明确写了
+「不要为了显得勤快而派单」，因为每一单都占并发名额、烧 token。
+
+**插件只在服务进程启动时跑一次 `setup`。** 所以第一次装、或者改了插件代码之后，要重启 OpenCode
+服务/应用，面板和事件入口才会出现；只重启对话不行。没起服务时 9 个工具照常可用，只是没有面板。
+
+**安全边界**：默认只绑 `127.0.0.1`，没有鉴权。不要直接暴露到公网；要接 GitHub webhook 就让
+`gh webhook forward` 或内网反向代理转发过来。
 
 ## 几个不只是接线的地方
 
@@ -107,6 +148,7 @@ src/
 │   ├── types.ts    Ticket / Input / 状态
 │   ├── tickets.ts  状态迁移、去重指纹、恢复说明
 │   ├── effects.ts  投递队列的退避与到期选择
+│   ├── source.ts   Trigger 模型、程序层准入、payload 解析
 │   └── spill.ts    截断
 ├── host/           唯一接触 OpenCode API 的一层
 │   ├── store.ts    工单 / 队列 / 暂停状态
@@ -114,6 +156,8 @@ src/
 │   ├── router.ts   固定 id 的 Router 会话
 │   ├── queue.ts    持久队列的排空循环
 │   ├── recover.ts  重启恢复
+│   ├── trigger.ts  事件准入：去重 → fast path → 投递
+│   ├── server.ts   本地 HTTP：/trigger、/、/api/board、/health
 │   └── models.ts   `provider/model` 解析
 ├── prompts.ts      Router 与 worker 的提示词
 └── index.ts        注册 agent 与 9 个工具

@@ -1,0 +1,205 @@
+import { beforeEach, describe, expect, it } from "vitest"
+import { formatTrigger, triage, triggerKey, type Trigger } from "../src/core/source.js"
+import type { TriggerReceipt } from "../src/host/store.js"
+import { listReceipts, saveReceipt } from "../src/host/store.js"
+import type { Ctx } from "../src/host/sessions.js"
+import { RECEIPT_TTL_MS, intake } from "../src/host/trigger.js"
+
+const NOW = 1_700_000_000_000
+const DAY = 24 * 60 * 60 * 1000
+const ROUTER = "ses_router"
+
+/** 最小的 storage 假对象：一个内存对象就够了，不碰宿主。 */
+const fakeCtx = (kv: Record<string, unknown>) =>
+  ({
+    storage: {
+      async get(key: string) {
+        return kv[key]
+      },
+      async set(key: string, value: unknown) {
+        kv[key] = value
+      },
+      async remove(key: string) {
+        delete kv[key]
+      },
+      async scan({ prefix }: { prefix: string }) {
+        return {
+          entries: Object.entries(kv)
+            .filter(([key]) => key.startsWith(prefix))
+            .map(([key, value]) => ({ key, value })),
+        }
+      },
+    },
+  }) as unknown as Ctx
+
+function trigger(overrides: Partial<Trigger> = {}): Trigger {
+  return {
+    id: "evt-1",
+    source: "github",
+    threadKey: "repo#42",
+    title: "PR #42 需要补一个测试",
+    body: "这个 PR 里新增的函数还没有单测，麻烦补一个覆盖边界条件的用例。",
+    at: NOW,
+    ...overrides,
+  }
+}
+
+function newStore(): Record<string, unknown> {
+  return {}
+}
+
+describe("triggerKey", () => {
+  it("同源同 id 相等", () => {
+    expect(triggerKey(trigger())).toBe(triggerKey(trigger()))
+  })
+
+  it("不同源或不同 id 不等", () => {
+    expect(triggerKey(trigger({ source: "im" }))).not.toBe(triggerKey(trigger()))
+    expect(triggerKey(trigger({ id: "evt-2" }))).not.toBe(triggerKey(trigger()))
+  })
+})
+
+describe("triage", () => {
+  it("空 body 拒绝", () => {
+    expect(triage(trigger({ body: "   " })).accept).toBe(false)
+  })
+
+  it("来源标记为噪音时拒绝", () => {
+    const verdict = triage(trigger({ hint: "noise" }))
+    expect(verdict.accept).toBe(false)
+    expect(verdict.reason).toContain("噪音")
+  })
+
+  it("body 少于 8 个字符拒绝", () => {
+    expect(triage(trigger({ body: "看看这个" })).accept).toBe(false)
+  })
+
+  it("来源标记为请求时接受", () => {
+    const verdict = triage(trigger({ hint: "request" }))
+    expect(verdict.accept).toBe(true)
+    expect(verdict.reason).toContain("请求")
+  })
+
+  it("没有 hint 但有内容时接受，交给模型判断", () => {
+    const verdict = triage(trigger())
+    expect(verdict.accept).toBe(true)
+    expect(verdict.reason).toContain("模型")
+  })
+})
+
+describe("formatTrigger", () => {
+  it("写清来源、会话流、标题与正文", () => {
+    const text = formatTrigger(trigger({ from: "rio" }))
+    expect(text).toContain("github")
+    expect(text).toContain("repo#42")
+    expect(text).toContain("PR #42 需要补一个测试")
+    expect(text).toContain("麻烦补一个覆盖边界条件的用例")
+    expect(text).toContain("来自 rio")
+  })
+
+  it("带上「这不一定是一个任务」的提示", () => {
+    expect(formatTrigger(trigger())).toContain("这不一定是一个任务")
+  })
+})
+
+describe("intake", () => {
+  let kv: Record<string, unknown>
+  let ctx: Ctx
+
+  beforeEach(() => {
+    kv = newStore()
+    ctx = fakeCtx(kv)
+  })
+
+  const receipts = () => listReceipts(ctx.storage)
+  const effects = () => Object.entries(kv).filter(([key]) => key.startsWith("effect/"))
+
+  it("首次收到：接受，回执记为 accepted", async () => {
+    const result = await intake(ctx, trigger(), ROUTER)
+    expect(result.status).toBe("accepted")
+
+    const all = await receipts()
+    expect(all).toHaveLength(1)
+    expect(all[0]?.accepted).toBe(true)
+  })
+
+  it("同一条事件第二次：duplicate，且回执数不变", async () => {
+    await intake(ctx, trigger(), ROUTER)
+    const before = (await receipts()).length
+
+    const second = await intake(ctx, trigger(), ROUTER)
+    expect(second.status).toBe("duplicate")
+    expect(await receipts()).toHaveLength(before)
+  })
+
+  it("来源标记为噪音：filtered，回执记为未接受", async () => {
+    const result = await intake(ctx, trigger({ hint: "noise" }), ROUTER)
+    expect(result.status).toBe("filtered")
+
+    const all = await receipts()
+    expect(all).toHaveLength(1)
+    expect(all[0]?.accepted).toBe(false)
+    expect(effects()).toHaveLength(0)
+  })
+
+  it("接受时落一条投递，正文就是投给 Router 的那段话", async () => {
+    const event = trigger()
+    await intake(ctx, event, ROUTER)
+
+    const entries = effects()
+    expect(entries).toHaveLength(1)
+    const effect = entries[0]?.[1] as { text?: string; sessionID?: string; kind?: string }
+    expect(effect.text).toBe(formatTrigger(event))
+    expect(effect.sessionID).toBe(ROUTER)
+    expect(effect.kind).toBe("wake")
+  })
+
+  it("过期回执会被清理，新近的留着", async () => {
+    const fresh: TriggerReceipt = {
+      key: "im\u0000old-fresh",
+      title: "一小时前的事件",
+      source: "im",
+      threadKey: "group#1",
+      at: NOW - 60 * 60 * 1000,
+      accepted: true,
+      reason: "交给模型判断",
+    }
+    const stale: TriggerReceipt = { ...fresh, key: "im\u0000old-stale", at: NOW - 8 * DAY }
+    await saveReceipt(ctx.storage, stale)
+    await saveReceipt(ctx.storage, fresh)
+
+    const result = await intake(ctx, trigger({ id: "evt-new", at: NOW }), ROUTER)
+    expect(result.status).toBe("accepted")
+
+    const keys = (await receipts()).map((receipt) => receipt.key)
+    expect(keys).not.toContain(stale.key)
+    expect(keys).toContain(fresh.key)
+    expect(keys.length).toBeLessThanOrEqual(2)
+    expect(RECEIPT_TTL_MS).toBe(7 * DAY)
+  })
+})
+
+describe("投递失败时的回滚", () => {
+  it("入队失败会撤掉回执，事件不会变成永久重复", async () => {
+    const kv: Record<string, unknown> = {}
+    const ctx = fakeCtx(kv)
+
+    // 让写入 effect 的那一步失败，模拟存储出错。
+    const storage = (ctx as unknown as { storage: { set: (k: string, v: unknown) => Promise<void> } }).storage
+    const originalSet = storage.set.bind(storage)
+    storage.set = async (key: string, value: unknown) => {
+      if (key.startsWith("effect/")) throw new Error("磁盘满了")
+      return originalSet(key, value)
+    }
+
+    await expect(intake(ctx, trigger(), ROUTER)).rejects.toThrow("磁盘满了")
+
+    const receipts = await listReceipts(ctx.storage)
+    expect(receipts).toHaveLength(0)
+
+    // 存储恢复后同一条事件还能再进来，而不是被判成 duplicate。
+    storage.set = originalSet
+    const retry = await intake(ctx, trigger(), ROUTER)
+    expect(retry.status).toBe("accepted")
+  })
+})

@@ -16,10 +16,12 @@ export interface KV {
 }
 
 const TICKET_PREFIX = "ticket/"
+const RECEIPT_PREFIX = "receipt/"
 const EFFECT_PREFIX = "effect/"
 const PAUSED_KEY = "state/paused"
 
 const ticketKey = (id: string) => `${TICKET_PREFIX}${id}`
+const receiptKey = (key: string) => `${RECEIPT_PREFIX}${key}`
 const effectKey = (id: string) => `${EFFECT_PREFIX}${id}`
 
 function isTicket(value: unknown): value is Ticket {
@@ -81,6 +83,48 @@ export async function removeEffect(kv: KV, id: string): Promise<void> {
 
 export async function listEffects(kv: KV): Promise<Effect[]> {
   return scanAll(kv, EFFECT_PREFIX, isEffect)
+}
+
+/* trigger receipts: 去重 + 面板上的近期流量 */
+
+export interface TriggerReceipt {
+  readonly key: string
+  readonly title: string
+  readonly source: string
+  readonly threadKey: string
+  readonly at: number
+  readonly accepted: boolean
+  readonly reason: string
+}
+
+function isReceipt(value: unknown): value is TriggerReceipt {
+  if (typeof value !== "object" || value === null) return false
+  const v = value as Record<string, unknown>
+  return typeof v.key === "string" && typeof v.accepted === "boolean"
+}
+
+export async function hasReceipt(kv: KV, key: string): Promise<boolean> {
+  return (await kv.get(receiptKey(key))) !== undefined
+}
+
+export async function removeReceipt(kv: KV, key: string): Promise<void> {
+  await kv.remove(receiptKey(key))
+}
+
+export async function saveReceipt(kv: KV, receipt: TriggerReceipt): Promise<void> {
+  await kv.set(receiptKey(receipt.key), receipt as never)
+}
+
+/** 最近的事件回执，新的在前。保留窗口由调用方决定。 */
+export async function listReceipts(kv: KV): Promise<TriggerReceipt[]> {
+  const receipts = await scanAll(kv, RECEIPT_PREFIX, isReceipt)
+  return receipts.sort((a, b) => b.at - a.at)
+}
+
+export async function pruneReceipts(kv: KV, olderThan: number): Promise<number> {
+  const stale = (await listReceipts(kv)).filter((r) => r.at < olderThan)
+  for (const receipt of stale) await kv.remove(receiptKey(receipt.key))
+  return stale.length
 }
 
 /* state */

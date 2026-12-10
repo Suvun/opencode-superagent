@@ -63,6 +63,13 @@
 
 ## 已知未覆盖
 
+- [ ] **worker 静默停住时工单永远 `open`**。2026-12-09 实测遇到一次：worker 被重启打断后
+      `recover` 成功投了续跑消息，它做了两步工具调用就 idle 了，没有调 `report`。
+      工单一直 `open`，health 也只说「在跑」。要修得先能监听「worker 会话变 idle」，
+      也就是文章第 6 节的 Watchdog；在那之前只能靠人看 `ticket_detail`。
+- [ ] **`setup` 只在服务进程启动时跑一次**。改了插件代码必须重启 OpenCode 服务，
+      否则内存里还是旧模块（已写进 README）。这解释了为什么「改了代码但面板没出现」。
+
 - [ ] **`opencode session list` 不列出 Router 会话**。API `/api/session?directory=` 里有，
       自定义 id、emoji 标题、`super-router` agent、permissions 都能单独排除，原因未查明。
       桌面侧边栏是否显示未验证。
@@ -82,11 +89,21 @@
       **判断标准**：拦截条件要读调用参数（命令里有 `sleep`、超时 > 30s）而不是能写成
       `action + resource` 字符串匹配时，才需要它。验证它必须真跑一次工具调用。
 
-## 信道（做完主干再接）
+## 信道
 
-- [ ] **IM 入口**。Telegram 长轮询优先（不需要公网/备案/企业审批）。
-- [ ] **`reply_to_channel` 工具**。Router 的输出要能写到指定信道，而不是只发在自己会话里。
-- [ ] **GitHub 事件源**。轮询 PR/Issue 评论与 CI。接了就必然要处理「本地缓存和 GitHub 真实状态不一致」。
+- [x] **事件入口**。本地 `POST /trigger`，JSON 进来经两级准入投给 Router。
+      去重按 `source + id`，回执保留 7 天。已验证（2026-12-09 curl 实跑 + 12 条服务测试）：
+      接受、重复、噪音过滤、短内容过滤、空 body、坏 JSON 400、未知路径 404、超 64KB 413、
+      `onTrigger`/`board` 抛错回 500 不崩、端口被占 reject（错误含端口号）、`close()` 幂等。
+      还验证了整条链：一条 accepted 事件让 Router 自己判断并派了单（工单出现在面板上）。
+- [x] **面板**。`GET /` 单页，2 秒刷新，显示工单/队列/近期事件。
+      用 HTTP 而不是桌面 GUI 插件——GUI 在这里没法验证。已验证：8029 字节单页、
+      `/api/board` 返回真实工单与回执（含 `needsPerson`）、深色渲染不依赖外部资源。
+- [ ] **IM 入口**。Telegram 长轮询优先（不需要公网/备案/企业审批），
+      收到消息后转成 `POST /trigger` 即可，核心不用改。
+- [ ] **`reply_to_channel` 工具**。现在 Router 只能回在自己的会话里；要真正 IM 双向需要它。
+- [ ] **GitHub webhook 适配**。把 GitHub 的 payload 映射成 Trigger 字段，加签名校验。
+      轮询版还要处理「本地缓存和 GitHub 真实状态不一致」。
 - [ ] **手机端**。零开发：`opencode pair --remote`。
 
 ## 主动能力（文章第 3 节，最贵也最容易烦人）

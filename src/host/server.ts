@@ -1,0 +1,479 @@
+/**
+ * 本地 HTTP 服务：事件入口 + 只读面板。
+ *
+ * 只依赖 `node:http`，刻意不引第三方框架。默认只绑回环地址，避免面板和
+ * `/trigger` 被局域网访问。
+ */
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
+
+export interface BoardTicket {
+  readonly id: string
+  readonly title: string
+  readonly state: string
+  readonly updatedAt: number
+  readonly needsPerson: boolean
+}
+
+export interface BoardReceipt {
+  readonly at: number
+  readonly title: string
+  readonly source: string
+  readonly accepted: boolean
+  readonly reason: string
+}
+
+export interface BoardData {
+  readonly paused: boolean
+  readonly tickets: readonly BoardTicket[]
+  readonly queue: { readonly pending: number; readonly dead: number }
+  readonly receipts: readonly BoardReceipt[]
+}
+
+export interface ServerOptions {
+  readonly port: number
+  /** 默认 127.0.0.1，绝不默认 0.0.0.0 */
+  readonly host?: string
+  readonly board: () => Promise<BoardData>
+  readonly onTrigger: (payload: unknown) => Promise<{ status: string; reason: string }>
+}
+
+export interface StartedServer {
+  readonly url: string
+  close(): Promise<void>
+}
+
+/** 请求体上限：64KB。超过就回 413 并断连，不再往下读。 */
+const BODY_LIMIT = 64 * 1024
+
+type BodyResult =
+  | { readonly ok: true; readonly text: string }
+  | { readonly ok: false; readonly tooLarge: true }
+
+function describeError(error: unknown): string {
+  if (error instanceof Error) return error.message
+  return String(error)
+}
+
+/** JSON 对象（不含数组和 null）。 */
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+/** 读请求体，超过上限时立刻暂停读取并返回失败，不把剩余数据读进内存。 */
+function readBody(req: IncomingMessage, limit: number): Promise<BodyResult> {
+  const declared = req.headers["content-length"]
+  if (declared !== undefined) {
+    const declaredSize = Number(declared)
+    if (Number.isFinite(declaredSize) && declaredSize > limit) {
+      req.pause()
+      return Promise.resolve({ ok: false, tooLarge: true })
+    }
+  }
+
+  return new Promise<BodyResult>((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let size = 0
+    let settled = false
+
+    const cleanup = () => {
+      req.removeListener("data", onData)
+      req.removeListener("end", onEnd)
+      req.removeListener("error", onError)
+    }
+
+    const settle = (result: BodyResult) => {
+      if (settled) return
+      settled = true
+      // 超限后不再消费数据流，交给调用方回 413 并断开。
+      if (!result.ok) req.pause()
+      cleanup()
+      resolve(result)
+    }
+
+    const fail = (error: unknown) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(error)
+    }
+
+    const onData = (chunk: Buffer) => {
+      size += chunk.byteLength
+      if (size > limit) {
+        settle({ ok: false, tooLarge: true })
+        return
+      }
+      chunks.push(chunk)
+    }
+
+    const onEnd = () => {
+      settle({ ok: true, text: Buffer.concat(chunks).toString("utf8") })
+    }
+
+    const onError = (error: unknown) => {
+      fail(error)
+    }
+
+    req.on("data", onData)
+    req.on("end", onEnd)
+    req.on("error", onError)
+  })
+}
+
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  value: unknown,
+  extraHeaders?: Record<string, string>,
+  onFlushed?: () => void,
+): void {
+  // JSON.stringify(undefined) 会返回 undefined，兜底成 null，保证有合法 JSON body。
+  const body = JSON.stringify(value) ?? "null"
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": String(Buffer.byteLength(body)),
+    "cache-control": "no-store",
+    ...extraHeaders,
+  })
+  res.end(body, onFlushed)
+}
+
+function sendHtml(res: ServerResponse, html: string): void {
+  res.writeHead(200, {
+    "content-type": "text/html; charset=utf-8",
+    "content-length": String(Buffer.byteLength(html)),
+    "cache-control": "no-store",
+  })
+  res.end(html)
+}
+
+async function handleRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  options: ServerOptions,
+): Promise<void> {
+  const url = new URL(req.url ?? "/", "http://localhost")
+  const method = req.method ?? "GET"
+
+  if (method === "GET" && url.pathname === "/") {
+    sendHtml(res, PANEL_HTML)
+    return
+  }
+
+  if (method === "GET" && url.pathname === "/api/board") {
+    try {
+      sendJson(res, 200, await options.board())
+    } catch (error) {
+      // 面板刷新失败不能把服务带崩。
+      sendJson(res, 500, { error: describeError(error) })
+    }
+    return
+  }
+
+  if (method === "GET" && url.pathname === "/health") {
+    sendJson(res, 200, { ok: true })
+    return
+  }
+
+  if (method === "POST" && url.pathname === "/trigger") {
+    const body = await readBody(req, BODY_LIMIT)
+    if (!body.ok) {
+      // 413 发完立即断开，不继续读剩余请求体。
+      sendJson(res, 413, { error: "payload too large" }, { connection: "close" }, () => {
+        res.destroy()
+      })
+      return
+    }
+
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(body.text)
+    } catch {
+      sendJson(res, 400, { error: "invalid json" })
+      return
+    }
+
+    if (!isJsonObject(parsed)) {
+      sendJson(res, 400, { error: "invalid json" })
+      return
+    }
+
+    try {
+      const result = await options.onTrigger(parsed)
+      sendJson(res, 200, result)
+    } catch (error) {
+      // onTrigger 抛错只反映成 500，进程继续服务。
+      sendJson(res, 500, { error: describeError(error) })
+    }
+    return
+  }
+
+  sendJson(res, 404, { error: "not found" })
+}
+
+export function startServer(options: ServerOptions): Promise<StartedServer> {
+  const host = options.host ?? "127.0.0.1"
+  const port = options.port
+
+  const server = createServer((req, res) => {
+    handleRequest(req, res, options).catch((error: unknown) => {
+      // 兜底：例如客户端中途断开导致读 body 失败。能回就回 500，不能回就断开。
+      if (res.headersSent || res.destroyed || res.writableEnded) {
+        res.destroy()
+        return
+      }
+      sendJson(res, 500, { error: describeError(error) })
+    })
+  })
+
+  return new Promise<StartedServer>((resolve, reject) => {
+    const onError = (error: Error) => {
+      server.removeListener("listening", onListening)
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === "EADDRINUSE") {
+        reject(new Error(`端口 ${port} 已被占用，请换一个端口重试`))
+        return
+      }
+      reject(new Error(`无法监听 ${host}:${port}：${error.message}`))
+    }
+
+    const onListening = () => {
+      server.removeListener("error", onError)
+
+      const address = server.address()
+      const actualPort =
+        typeof address === "object" && address !== null ? address.port : port
+      // IPv6 字面量放进 URL 需要方括号。
+      const displayHost = host.includes(":") ? `[${host}]` : host
+
+      let closed = false
+      const close = (): Promise<void> => {
+        if (closed) return Promise.resolve()
+        closed = true
+
+        return new Promise<void>((done, fail) => {
+          server.close((error) => {
+            if (error) fail(error)
+            else done()
+          })
+          // 关闭所有连接，包括 keep-alive 空闲连接和正在处理的请求。
+          server.closeIdleConnections?.()
+          server.closeAllConnections?.()
+        })
+      }
+
+      // 启动后的底层错误不再有调用方接收，吞掉避免整个进程被 'error' 事件带崩。
+      server.on("error", () => {})
+
+      resolve({ url: `http://${displayHost}:${actualPort}`, close })
+    }
+
+    server.once("error", onError)
+    server.once("listening", onListening)
+    server.listen(port, host)
+  })
+}
+
+/**
+ * 单页面板：内联 CSS/JS，无外部资源。所有动态内容都用 esc() 转义后再拼进 HTML。
+ * 注意：这里刻意用字符串拼接而不是模板字符串，避免与外层 TypeScript 模板冲突。
+ */
+const PANEL_HTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Superagent 面板</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px;
+    background: #0d1117;
+    color: #c9d1d9;
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  header { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 20px; }
+  h1 { margin: 0; font-size: 20px; font-weight: 600; }
+  h2 { margin: 24px 0 12px; font-size: 13px; font-weight: 600; color: #8b949e; text-transform: uppercase; letter-spacing: .04em; }
+  .conn { padding: 4px 10px; border-radius: 999px; background: #3d1d1d; color: #f85149; border: 1px solid #6e2a2a; font-size: 12px; }
+  .stats { display: flex; gap: 12px; flex-wrap: wrap; }
+  .stat { min-width: 128px; padding: 12px 14px; border: 1px solid #21262d; border-radius: 8px; background: #161b22; }
+  .stat .label { display: block; font-size: 12px; color: #8b949e; }
+  .stat .value { display: block; margin-top: 2px; font-size: 20px; font-weight: 600; }
+  .value.running { color: #3fb950; }
+  .value.paused { color: #f0883e; }
+  table { width: 100%; border-collapse: collapse; background: #161b22; border: 1px solid #21262d; border-radius: 8px; overflow: hidden; }
+  th, td { padding: 8px 12px; text-align: left; border-bottom: 1px solid #21262d; vertical-align: top; }
+  th { font-size: 12px; color: #8b949e; font-weight: 600; background: #1c2128; }
+  tbody tr:last-child td { border-bottom: none; }
+  .id { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; color: #8b949e; white-space: nowrap; }
+  .state { font-size: 12px; font-weight: 600; }
+  .state-open { color: #58a6ff; }
+  .state-attention { color: #f0883e; }
+  .state-done { color: #3fb950; }
+  .state-failed { color: #f85149; }
+  .state-stopped { color: #8b949e; }
+  .state-unknown { color: #c9d1d9; }
+  .needs-person td { font-weight: 600; }
+  .needs { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 999px; background: #3d2b12; color: #f0883e; font-size: 11px; font-weight: 600; }
+  .empty { color: #8b949e; text-align: center; padding: 16px; }
+  .receipts { list-style: none; margin: 0; padding: 0; border: 1px solid #21262d; border-radius: 8px; background: #161b22; }
+  .receipts li { display: flex; gap: 10px; flex-wrap: wrap; padding: 8px 12px; border-bottom: 1px solid #21262d; align-items: baseline; }
+  .receipts li:last-child { border-bottom: none; }
+  .receipts .time { color: #8b949e; font-size: 12px; min-width: 72px; }
+  .receipts .source { color: #58a6ff; font-size: 12px; }
+  .receipts .title { font-weight: 600; }
+  .receipts .reason { color: #8b949e; flex: 1 1 240px; }
+  .accepted { color: #3fb950; font-size: 12px; font-weight: 600; }
+  .rejected { color: #f85149; font-size: 12px; font-weight: 600; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Superagent 面板</h1>
+  <span id="conn" class="conn" hidden>连接断开，正在重试…</span>
+</header>
+<main>
+  <section id="stats" class="stats"></section>
+
+  <h2>工单</h2>
+  <table>
+    <thead>
+      <tr><th>ID</th><th>标题</th><th>状态</th><th>更新时间</th></tr>
+    </thead>
+    <tbody id="tickets">
+      <tr><td colspan="4" class="empty">加载中…</td></tr>
+    </tbody>
+  </table>
+
+  <h2>最近事件</h2>
+  <ul id="receipts" class="receipts">
+    <li class="empty">加载中…</li>
+  </ul>
+</main>
+<script>
+(function () {
+  'use strict'
+
+  var connBanner = document.getElementById('conn')
+
+  // 所有要拼进 HTML 的字符串都先过这里，含 & < > " ' 五个字符。
+  function esc(value) {
+    return String(value === null || value === undefined ? '' : value).replace(/[&<>"']/g, function (ch) {
+      if (ch === '&') return '&amp;'
+      if (ch === '<') return '&lt;'
+      if (ch === '>') return '&gt;'
+      if (ch === '"') return '&quot;'
+      return '&#39;'
+    })
+  }
+
+  function relTime(ts) {
+    if (typeof ts !== 'number' || !isFinite(ts)) return '—'
+    var diff = Date.now() - ts
+    if (diff < 0) return '刚刚'
+    var minutes = Math.floor(diff / 60000)
+    if (minutes < 1) return '刚刚'
+    if (minutes < 60) return minutes + ' 分钟前'
+    var hours = Math.floor(minutes / 60)
+    if (hours < 24) return hours + ' 小时前'
+    return Math.floor(hours / 24) + ' 天前'
+  }
+
+  function absTime(ts) {
+    if (typeof ts !== 'number' || !isFinite(ts)) return ''
+    return new Date(ts).toISOString()
+  }
+
+  function stateClass(state) {
+    if (state === 'open') return 'state-open'
+    if (state === 'attention') return 'state-attention'
+    if (state === 'done') return 'state-done'
+    if (state === 'failed') return 'state-failed'
+    if (state === 'stopped') return 'state-stopped'
+    return 'state-unknown'
+  }
+
+  function renderStats(data) {
+    var tickets = Array.isArray(data.tickets) ? data.tickets.length : 0
+    var queue = data.queue && typeof data.queue === 'object' ? data.queue : {}
+    document.getElementById('stats').innerHTML =
+      '<div class="stat"><span class="label">状态</span><span class="value ' + (data.paused ? 'paused' : 'running') + '">' + (data.paused ? '已暂停' : '运行中') + '</span></div>' +
+      '<div class="stat"><span class="label">队列待投递</span><span class="value">' + esc(queue.pending) + '</span></div>' +
+      '<div class="stat"><span class="label">死信</span><span class="value">' + esc(queue.dead) + '</span></div>' +
+      '<div class="stat"><span class="label">工单</span><span class="value">' + esc(tickets) + '</span></div>'
+  }
+
+  function renderTickets(tickets) {
+    var body = document.getElementById('tickets')
+    if (!tickets.length) {
+      body.innerHTML = '<tr><td colspan="4" class="empty">暂无工单</td></tr>'
+      return
+    }
+    body.innerHTML = tickets.map(function (t) {
+      var needs = t.needsPerson ? ' <span class="needs">需要人</span>' : ''
+      return '<tr class="' + (t.needsPerson ? 'needs-person' : '') + '">' +
+        '<td class="id">' + esc(t.id) + '</td>' +
+        '<td>' + esc(t.title) + needs + '</td>' +
+        '<td><span class="state ' + stateClass(t.state) + '">' + esc(t.state) + '</span></td>' +
+        '<td title="' + esc(absTime(t.updatedAt)) + '">' + esc(relTime(t.updatedAt)) + '</td>' +
+      '</tr>'
+    }).join('')
+  }
+
+  function renderReceipts(receipts) {
+    var list = document.getElementById('receipts')
+    if (!receipts.length) {
+      list.innerHTML = '<li class="empty">暂无事件</li>'
+      return
+    }
+    list.innerHTML = receipts.map(function (r) {
+      var accepted = r.accepted
+        ? '<span class="accepted">接受</span>'
+        : '<span class="rejected">拒绝</span>'
+      return '<li>' +
+        '<span class="time">' + esc(relTime(r.at)) + '</span>' +
+        accepted +
+        '<span class="source">' + esc(r.source) + '</span>' +
+        '<span class="title">' + esc(r.title) + '</span>' +
+        '<span class="reason">' + esc(r.reason) + '</span>' +
+      '</li>'
+    }).join('')
+  }
+
+  function render(data) {
+    renderStats(data)
+    renderTickets(Array.isArray(data.tickets) ? data.tickets : [])
+    renderReceipts(Array.isArray(data.receipts) ? data.receipts : [])
+  }
+
+  function setConnected(ok) {
+    connBanner.hidden = ok
+  }
+
+  function refresh() {
+    fetch('/api/board', { cache: 'no-store', headers: { accept: 'application/json' } })
+      .then(function (res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        return res.json()
+      })
+      .then(function (data) {
+        render(data)
+        setConnected(true)
+      })
+      .catch(function () {
+        // 刷新失败不清空已有内容，只显示提示，下一轮继续重试。
+        setConnected(false)
+      })
+  }
+
+  refresh()
+  setInterval(refresh, 2000)
+})()
+</script>
+</body>
+</html>`
