@@ -37,10 +37,13 @@ There is one Router for everything, like dsh-world's "home session": it lives in
 configurable with the `home` option) that is not any project. You tell it about work in all your projects, and it dispatches workers into the right one.
 
 1. You can reach it from any project (desktop app, when installed as a package):
-   - Click **⚡ Router** in the title bar, or press `Cmd+Alt+R` (change it in Settings › Shortcuts), to open the Router session;
-     the button shows a count when tickets need a person.
+   - Click **⚡ Router** in the title bar (in a narrow window it shows as a speech-bubble icon at the bottom left), or press `Cmd+Alt+R`
+     (change it in Settings › Shortcuts), to open the Router session; the button shows a count when tickets need a person.
    - In any session's composer, type `/router do X in my_note`: the text goes straight to the Router, then the Router opens so you can read the reply.
    - Or open the home directory `~/.local/share/opencode-superagent` in OpenCode; the session titled **⚡ Super Router** is the Router.
+
+   <img src="docs/images/router-slash.png" alt="The /router suggestion in the composer" width="480">
+   <img src="docs/images/router-button.png" alt="The Router button at the bottom left" width="120">
 
    The plugin creates it on first start (its id is derived from a hash of the home directory). To use a different one: type `/super-router new` in any session,
    or open a session yourself and type `/super-router here` to make it the Router. See "Routers can be created and replaced" below.
@@ -118,6 +121,8 @@ The Watchdog session is also recognized by id: it can use `tell` / `stop_ticket`
 but cannot `delegate` or `pause`, and cannot create or replace the Router (the same for the tool and for `/super-router`).
 
 ## Sidebar panel (requires installing as a "package")
+
+<img src="docs/images/board-panel.png" alt="The Superagent side panel: running, pending, dead-letter and ticket counts, the ticket list and recent events" width="320">
 
 The session sidebar has a permanent **Superagent** tab (pinned first, cannot be closed). Open it for an overview of tickets:
 status, queue, ticket list (click in for the full report), input history, dead letters.

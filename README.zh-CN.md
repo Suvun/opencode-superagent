@@ -37,10 +37,13 @@ Router 会话里就没有调度工具。也不要在项目的 `opencode.json` �
 可以用 `home` 选项改），不属于任何项目。你所有项目的事都跟它说，它把 worker 派到对应的项目里干活。
 
 1. 在任何项目里都能找到它（桌面端，按「包」安装时）：
-   - 点标题栏的 **⚡ Router** 按钮，或按 `Cmd+Alt+R`（可在 设置 › 快捷键 里改），直接打开 Router 会话；
-     有要人看的单时按钮上会带数字。
+   - 点标题栏的 **⚡ Router** 按钮（窗口较窄时只显示成左下角的对话气泡图标），或按 `Cmd+Alt+R`
+     （可在 设置 › 快捷键 里改），直接打开 Router 会话；有要人看的单时按钮上会带数字。
    - 在任意会话的输入框里敲 `/router 在 my_note 里整理笔记`：这句话直接交给 Router，然后切到 Router 看回复。
    - 也可以在 OpenCode 里打开家目录 `~/.local/share/opencode-superagent`，标题为 **⚡ Super Router** 的会话就是它。
+
+   <img src="docs/images/router-slash.png" alt="输入框里敲 /router 时的命令提示" width="480">
+   <img src="docs/images/router-button.png" alt="左下角的 Router 按钮" width="120">
 
    第一次启动时插件自动建它（id 由家目录哈希派生）。想换一个：在任意会话里敲 `/super-router new` 新建，
    或者自己开一个会话敲 `/super-router here` 把它设为 Router。详见下面「Router 可以新建和更换」。
@@ -118,6 +121,8 @@ Watchdog 会话也按 id 认：它能用 `tell` / `stop_ticket` / `retry_dead` �
 不能 `delegate`、`pause`，也不能新建或更换 Router（工具和 `/super-router` 都一样）。
 
 ## 侧栏面板（需要按「包」安装）
+
+<img src="docs/images/board-panel.png" alt="侧栏的 Superagent 面板：运行中、待投递、死信、工单数，工单列表和最近事件" width="320">
 
 会话侧栏里有一个常驻的 **Superagent** 标签（钉在最前，关不掉），点开就是工单总览：
 状态、队列、工单列表（点进去看完整汇报）、插话记录、死信。
