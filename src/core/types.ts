@@ -11,11 +11,13 @@ export type TicketState =
   | "done"
   | "failed"
   | "stopped"
-  /** 投机工单没做出值得交付的东西，被无声丢掉。工作树已经删了。 */
+  /**
+   * 只为读旧数据保留：投机执行已经移除，新工单不会再进这个状态。
+   * 存储里留下的 dropped 工单按终态对待。
+   */
   | "dropped"
 
-/** `dropped` 只有投机工单能报：没人要求的事，没做出东西就不用让人知道。 */
-export type ReportStatus = "progress" | "question" | "done" | "failed" | "dropped"
+export type ReportStatus = "progress" | "question" | "done" | "failed"
 
 /** One message pushed into a running worker, from the Router or from a person. */
 export interface InputRecord {
@@ -52,8 +54,6 @@ export interface Ticket {
   /** Router 附的路由背景：只写归属、用户明确的限制，不写实现方案。 */
   readonly note?: string
   readonly origin?: TicketOrigin
-  /** worker 干活的目录。只有按工单隔离工作目录时才有；没有就是和别人共用工作区。 */
-  readonly directory?: string
   /** 提出请求的会话，也就是 Router */
   readonly parentSessionID: string
   /** 干活的会话 */
@@ -77,15 +77,6 @@ export interface Ticket {
   readonly silentStops?: number
   /** 有消息没送到。和 state 无关：已完成的工单也可能汇报没送出去。 */
   readonly deliveryFailure?: DeliveryFailure
-  /**
-   * 投机工单：没人要求，按人写的规则看到外部事件后提前在后台试做。
-   * 只有 `done` 会打扰人，其余结局都是无声丢弃。被 Router 接手（tell）后去掉，按普通工单对待。
-   */
-  readonly speculative?: true
-  /** Router 派投机单时给的理由（命中了哪条规则）。接手后仍保留，用来看出它原本是投机的。 */
-  readonly speculationReason?: string
-  /** 为什么被丢弃（`dropped`）。worker 自己报的丢弃，原话在 `report` 里。 */
-  readonly dropReason?: string
 }
 
 export interface ReportSummary {
@@ -106,12 +97,5 @@ export const needsPerson = (state: TicketState): boolean =>
  * 这张工单现在要不要人看一眼。比 `needsPerson` 多一种情况：有消息没送到——
  * 一张 done 的工单，如果「已完成」那条汇报没送到 Router，看状态是看不出来的。
  */
-export const needsAttention = (ticket: Pick<Ticket, "state" | "deliveryFailure" | "speculative">): boolean =>
-  needsPerson(ticket.state) || (ticket.deliveryFailure !== undefined && deliveryMatters(ticket))
-
-/**
- * 这张工单的「有消息没送到」值不值得让人知道。投机工单只有 `done` 那条汇报是要送给人的，
- * 别的（催它汇报、Watchdog 的提醒）没送到也不该为一件没人要求的事去打扰人——时间预算到了它自己会被丢掉。
- */
-export const deliveryMatters = (ticket: Pick<Ticket, "state" | "speculative">): boolean =>
-  ticket.speculative !== true || ticket.state === "done"
+export const needsAttention = (ticket: Pick<Ticket, "state" | "deliveryFailure">): boolean =>
+  needsPerson(ticket.state) || ticket.deliveryFailure !== undefined

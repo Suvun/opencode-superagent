@@ -33,8 +33,6 @@ describe("调度会话的权限规则", () => {
     ["webfetch", "https://example.com"],
     ["websearch", "opencode plugin"],
     ["question", "*"],
-    ["browser", "*"],
-    ["skill", "*"],
   ])("只读动作 %s 直接放行，不问人", (action, resource) => {
     expect(effectOf(DISPATCHER_PERMISSIONS, action, resource)).toBe("allow")
   })
@@ -66,7 +64,7 @@ describe("给已有会话补规则", () => {
     { action: "edit", resource: "*", effect: "deny" },
     { action: "execute", resource: "*", effect: "deny" },
     { action: "subagent", resource: "*", effect: "deny" },
-    { action: "browser", resource: "*", effect: "allow" },
+    { action: "glob", resource: "notes/*", effect: "allow" },
     { action: "skill", resource: "browser", effect: "allow" },
   ]
 
@@ -84,7 +82,7 @@ describe("给已有会话补规则", () => {
 
   it("别人加的规则留着（比如用户点过「始终允许」的）", () => {
     const merged = withDispatcherPermissions(LEGACY)
-    expect(effectOf(merged, "browser", "*")).toBe("allow")
+    expect(merged).toContainEqual({ action: "glob", resource: "notes/*", effect: "allow" })
     expect(effectOf(merged, "skill", "browser")).toBe("allow")
   })
 
@@ -102,5 +100,48 @@ describe("给已有会话补规则", () => {
   it("规则表不是数组或里面有坏项时不抛错", () => {
     expect(withDispatcherPermissions(null)).toEqual(withDispatcherPermissions([]))
     expect(withDispatcherPermissions([{ action: "glob" }, "x", null])).toEqual(withDispatcherPermissions([]))
+  })
+})
+
+describe("不替用户改全局配置里表过态的事", () => {
+  it("规则里不写 browser 和 skill：没匹配上，就轮到用户全局配置里的规则说了算", () => {
+    expect(effectOf(DISPATCHER_PERMISSIONS, "browser", "*")).toBeUndefined()
+    expect(effectOf(DISPATCHER_PERMISSIONS, "skill", "pdf")).toBeUndefined()
+  })
+
+  it("全局「skill 全禁、只放行几个」排在前面时，我们的规则不会把它盖掉", () => {
+    const global: PermissionRule[] = [
+      { action: "skill", resource: "*", effect: "deny" },
+      { action: "skill", resource: "pdf", effect: "allow" },
+      { action: "browser", resource: "*", effect: "deny" },
+    ]
+    // 宿主的合并顺序：全局/agent 规则在前，会话规则在后。
+    const merged = [...global, ...DISPATCHER_PERMISSIONS]
+    expect(effectOf(merged, "skill", "pdf")).toBe("allow")
+    expect(effectOf(merged, "skill", "novel-writing")).toBe("deny")
+    expect(effectOf(merged, "browser", "*")).toBe("deny")
+  })
+
+  /** 上一版写进会话的样子：多了两条通配放行。 */
+  const PREVIOUS: PermissionRule[] = [
+    ...DISPATCHER_PERMISSIONS.filter((rule) => rule.effect !== "deny"),
+    { action: "browser", resource: "*", effect: "allow" },
+    { action: "skill", resource: "*", effect: "allow" },
+    ...DISPATCHER_PERMISSIONS.filter((rule) => rule.effect === "deny"),
+  ]
+
+  it("上一版写进会话的那两条通配放行：被认出来需要更新，补规则时拿掉", () => {
+    expect(hasDispatcherPermissions(PREVIOUS)).toBe(false)
+    const fixed = withDispatcherPermissions(PREVIOUS)
+    expect(fixed).not.toContainEqual({ action: "browser", resource: "*", effect: "allow" })
+    expect(fixed).not.toContainEqual({ action: "skill", resource: "*", effect: "allow" })
+    expect(hasDispatcherPermissions(fixed)).toBe(true)
+    expect(effectOf(fixed, "glob", "a/*")).toBe("allow")
+    expect(effectOf(fixed, "shell", "ls")).toBe("deny")
+  })
+
+  it("针对单个技能的放行不动：那不是通配，盖不掉用户的整张名单", () => {
+    const fixed = withDispatcherPermissions([...PREVIOUS, { action: "skill", resource: "pdf", effect: "allow" }])
+    expect(fixed).toContainEqual({ action: "skill", resource: "pdf", effect: "allow" })
   })
 })

@@ -12,8 +12,6 @@ export interface BoardTicket {
   readonly state: string
   readonly updatedAt: number
   readonly needsPerson: boolean
-  /** 投机工单：没人要求，按规则提前在做。 */
-  readonly speculative: boolean
 }
 
 export interface BoardReceipt {
@@ -22,8 +20,6 @@ export interface BoardReceipt {
   readonly source: string
   readonly accepted: boolean
   readonly reason: string
-  /** 观察模式下 Router 想对这条事件投机：什么时候、为什么。没有就是 null。 */
-  readonly wouldSpeculate: { readonly at: number; readonly reason: string } | null
 }
 
 export interface BoardData {
@@ -594,6 +590,7 @@ const PANEL_HTML = `<!doctype html>
     if (state === 'done') return 'state-done'
     if (state === 'failed') return 'state-failed'
     if (state === 'stopped') return 'state-stopped'
+    // dropped 只会出现在旧数据里（投机执行已经移除）。
     if (state === 'dropped') return 'state-dropped'
     return 'state-unknown'
   }
@@ -629,7 +626,6 @@ const PANEL_HTML = `<!doctype html>
 
       var titleCell = el('td', '', t.title)
       if (t.needsPerson) titleCell.appendChild(el('span', 'needs', '需要人'))
-      if (t.speculative) titleCell.appendChild(el('span', 'reason', ' 投机'))
       row.appendChild(titleCell)
 
       var stateCell = el('td')
@@ -658,9 +654,6 @@ const PANEL_HTML = `<!doctype html>
       item.appendChild(el('span', 'source', r.source))
       item.appendChild(el('span', 'title', r.title))
       item.appendChild(el('span', 'reason', r.reason))
-      if (r.wouldSpeculate && typeof r.wouldSpeculate === 'object') {
-        item.appendChild(el('span', 'source', '本会提前做：' + r.wouldSpeculate.reason))
-      }
       list.appendChild(item)
     })
   }

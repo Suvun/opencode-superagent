@@ -35,11 +35,6 @@ export interface OpenTicketInput {
   readonly now: number
   readonly note?: string
   readonly origin?: TicketOrigin
-  readonly directory?: string
-  /** 投机工单：没人要求，按规则提前试做。 */
-  readonly speculative?: boolean
-  /** 投机的理由：命中了哪条规则、为什么值得提前做。 */
-  readonly speculationReason?: string
 }
 
 export function openTicket(input: OpenTicketInput): Ticket {
@@ -49,9 +44,6 @@ export function openTicket(input: OpenTicketInput): Ticket {
     request: input.request,
     ...(input.note ? { note: input.note } : {}),
     ...(input.origin ? { origin: input.origin } : {}),
-    ...(input.directory ? { directory: input.directory } : {}),
-    ...(input.speculative ? { speculative: true as const } : {}),
-    ...(input.speculative && input.speculationReason ? { speculationReason: input.speculationReason } : {}),
     parentSessionID: input.parentSessionID,
     workerSessionID: input.workerSessionID,
     state: "open",
@@ -65,12 +57,10 @@ const STATE_AFTER: Record<ReportStatus, TicketState> = {
   question: "attention",
   done: "done",
   failed: "failed",
-  dropped: "dropped",
 }
 
-/** 这条汇报会把工单带到哪个状态。投机工单的 failed 不留 failed：没人要求的事做不成，等于没有结果，无声丢掉。 */
-function stateAfter(ticket: Ticket, status: ReportStatus): TicketState {
-  if (status === "failed" && ticket.speculative && ticket.state === "open") return "dropped"
+/** 这条汇报会把工单带到哪个状态。 */
+function stateAfter(status: ReportStatus): TicketState {
   return STATE_AFTER[status]
 }
 
@@ -82,55 +72,24 @@ function stateAfter(ticket: Ticket, status: ReportStatus): TicketState {
  * 可能触发重派。调用方两处都要用这同一个判断。
  */
 export function acceptsReport(ticket: Ticket, status: ReportStatus): boolean {
-  // 两种状态只对一类工单成立：dropped 只给投机工单（人要求的事结果必须有人知道），
-  // question 只给普通工单（投机任务不问人）。
-  if (status === "dropped" && !ticket.speculative) return false
-  if (status === "question" && ticket.speculative) return false
   if (!isTerminal(ticket.state)) return true
-  // dropped 是终态，工作树已经删了，之后什么都不收。
+  // 存储里留下的旧 dropped 工单也是终态，之后什么都不收。
   return ticket.state === "done" && status === "failed"
 }
 
 /**
- * 一条汇报怎么处理。四种去向：
+ * 一条汇报怎么处理。两种去向：
  * - refuse：不收，不记录也不转；`reason` 是回给 worker 的话；
- * - deliver：记录并转给 Router（普通工单的全部状态，投机工单的 done）；
- * - silent：只记录，不转（投机工单的 progress）；
- * - drop：工单进 dropped、删工作树，不转（投机工单的 failed / dropped）。
- *
- * 投机工单 done 之后再报 failed 照普通工单转给 Router：Router 已经告诉用户「提前做好了」，
- * 这时候不吭声地丢掉，用户手上就是一个错的结论，工作树也没了。
+ * - deliver：记录并转给 Router。
  */
-export type ReportRoute =
-  | { readonly kind: "refuse"; readonly reason: string }
-  | { readonly kind: "deliver" }
-  | { readonly kind: "silent" }
-  | { readonly kind: "drop" }
+export type ReportRoute = { readonly kind: "refuse"; readonly reason: string } | { readonly kind: "deliver" }
 
 export function routeReport(ticket: Ticket, status: ReportStatus): ReportRoute {
-  if (status === "dropped" && !ticket.speculative) {
-    return {
-      kind: "refuse",
-      reason: `工单 ${ticket.id} 是有人明确要求的，不能报 dropped：结果必须有人知道。做完了报 done，做不下去报 failed 并说明卡在哪。`,
-    }
-  }
-  if (status === "question" && ticket.speculative) {
-    return {
-      kind: "refuse",
-      reason:
-        `工单 ${ticket.id} 是投机任务，没有人要求你做，也没有人会回答问题。` +
-        "需要人拍板才能继续，就用 superagent_report 报 dropped，并在 message 里写明需要谁决定什么。",
-    }
-  }
   if (!acceptsReport(ticket, status)) {
     return {
       kind: "refuse",
       reason: `工单 ${ticket.id} 已经结束（${ticket.state}），这条汇报没有记录，也没有转给 Router。不用再继续这个任务。`,
     }
-  }
-  if (ticket.speculative && ticket.state === "open") {
-    if (status === "progress") return { kind: "silent" }
-    if (status === "failed" || status === "dropped") return { kind: "drop" }
   }
   return { kind: "deliver" }
 }
@@ -146,13 +105,11 @@ export function applyReport(
   if (!acceptsReport(ticket, report.status)) return ticket
   // 有汇报了：「没汇报就停」的计数清零。
   const { silentStops: _silentStops, ...rest } = ticket
-  const state = stateAfter(ticket, report.status)
   return {
     ...rest,
-    state,
+    state: stateAfter(report.status),
     updatedAt: report.at,
     report: { status: report.status, message: report.message, at: report.at },
-    ...(state === "dropped" ? { dropReason: `worker 自己报了 ${report.status}` } : {}),
   }
 }
 
@@ -174,7 +131,7 @@ export function reportKey(status: ReportStatus, message: string): string {
  * 所以还要求这条汇报不会改变工单状态。
  */
 export function isDuplicateDelivery(ticket: Ticket, key: string, status: ReportStatus): boolean {
-  return ticket.lastDelivery === key && stateAfter(ticket, status) === ticket.state
+  return ticket.lastDelivery === key && stateAfter(status) === ticket.state
 }
 
 export function withDelivery(ticket: Ticket, key: string): Ticket {
@@ -201,7 +158,7 @@ export function withInput(
  * 一句补充不能把它翻回来，要接着做得重新派单。
  */
 export function acceptsInput(ticket: Ticket): boolean {
-  // dropped 也不行：工作树已经删了，worker 没有东西可以接着做。
+  // 存储里留下的旧 dropped 工单也不行：它已经结束了，没有东西可以接着做。
   return ticket.state !== "stopped" && ticket.state !== "dropped"
 }
 
@@ -228,9 +185,7 @@ export function markUndelivered(
   now: number,
   failure: { effectID: string; error: string },
 ): Ticket {
-  // 投机工单不拉到 attention：没人要求的事，不值得为一条没送到的催问去占人的注意力，
-  // 它会在时间预算到时被丢掉。失败照样记在字段上，留个底。
-  const pull = !isTerminal(ticket.state) && !ticket.speculative
+  const pull = !isTerminal(ticket.state)
   return {
     ...ticket,
     ...(pull ? { state: "attention" as const } : {}),
@@ -257,8 +212,6 @@ export type IdleVerdict =
   | { readonly kind: "nudge"; readonly ticket: Ticket; readonly text: string }
   /** 催过了还是不汇报：拉到 attention，交给 Router。 */
   | { readonly kind: "escalate"; readonly ticket: Ticket; readonly text: string }
-  /** 投机工单：不上报，直接丢掉（工单已经是 dropped，调用方删工作树）。 */
-  | { readonly kind: "drop"; readonly ticket: Ticket }
 
 /**
  * worker 的回合结束了、没有后台工作在跑、也没有待处理的输入。
@@ -275,22 +228,12 @@ export function onWorkerIdle(ticket: Ticket, now: number): IdleVerdict {
     return {
       kind: "nudge",
       ticket: { ...ticket, silentStops: stops, updatedAt: now },
-      text: ticket.speculative
-        ? [
-            `${head} 你的回合结束了，但这个投机任务还没有汇报。`,
-            "有值得交付的结果就用 superagent_report 报 done；没有，或者需要人拍板，就报 dropped 并写明原因；",
-            "还没做完就接着做。再不汇报，这张工单会被直接丢掉，工作树一起删掉。",
-          ].join("\n")
-        : [
-            `${head} 你的回合结束了，但这个任务还没有汇报。`,
-            "做完了就用 superagent_report 报 done；需要人拍板报 question；做不下去报 failed；",
-            "还没做完就接着做。不汇报的话，没有人知道这个任务现在是什么状态。",
-          ].join("\n"),
+      text: [
+        `${head} 你的回合结束了，但这个任务还没有汇报。`,
+        "做完了就用 superagent_report 报 done；需要人拍板报 question；做不下去报 failed；",
+        "还没做完就接着做。不汇报的话，没有人知道这个任务现在是什么状态。",
+      ].join("\n"),
     }
-  }
-  // 投机工单不上报：为一件没人要求的事叫醒 Router 不值得。
-  if (ticket.speculative) {
-    return { kind: "drop", ticket: dropTicket({ ...ticket, silentStops: stops }, now, "没汇报就停了") }
   }
   const last = ticket.report
     ? `最近一次汇报（${ticket.report.status}）：${ticket.report.message.split("\n")[0]?.slice(0, 200) ?? ""}`
@@ -310,8 +253,6 @@ export type HaltVerdict =
   | { readonly kind: "ignore" }
   /** 拉到 attention，交给 Router。 */
   | { readonly kind: "escalate"; readonly ticket: Ticket; readonly text: string }
-  /** 投机工单：不上报，直接丢掉。 */
-  | { readonly kind: "drop"; readonly ticket: Ticket }
 
 /**
  * worker 变成空闲，但空闲钩子没有来过——宿主在会话被中断、或模型调用失败之后不触发那个钩子。
@@ -320,10 +261,8 @@ export type HaltVerdict =
  * 自动把它叫起来等于跟人对着干。所以直接交给 Router，由它（或人）决定叫不叫醒。
  * `silentStops` 不动：那是「回合正常结束但没汇报」的计数，和这里是两回事。
  */
-export function onWorkerHalted(ticket: Ticket, now: number): HaltVerdict {
+export function onWorkerHalted(ticket: Ticket, now: number, cause?: string): HaltVerdict {
   if (ticket.state !== "open") return { kind: "ignore" }
-  // 投机工单停住了就算了：不叫醒 Router，也不叫醒 worker。
-  if (ticket.speculative) return { kind: "drop", ticket: dropTicket(ticket, now, "停住了，没有汇报") }
   const last = ticket.report
     ? `最近一次汇报（${ticket.report.status}）：${ticket.report.message.split("\n")[0]?.slice(0, 200) ?? ""}`
     : "它从头到尾没有汇报过。"
@@ -332,7 +271,7 @@ export function onWorkerHalted(ticket: Ticket, now: number): HaltVerdict {
     ticket: { ...ticket, state: "attention", updatedAt: now },
     text: [
       `[${ticket.id}｜${ticket.title}] 停住了，没有汇报`,
-      `worker 停下了，但不是正常收尾：可能是被中断（包括有人手动停掉），也可能是模型调用失败。${last}`,
+      `worker 停下了，但不是正常收尾：${cause ?? "可能是被中断（包括有人手动停掉），也可能是模型调用失败"}。${last}`,
       "系统没有叫醒它。要它接着干用 superagent_tell（会把它叫起来），不要了就 superagent_stop_ticket。",
     ].join("\n"),
   }
@@ -344,12 +283,10 @@ export function onWorkerHalted(ticket: Ticket, now: number): HaltVerdict {
  *
  * 不碰 `report`：汇报原文是唯一的全文留底，Watchdog 的判断只放在投给 Router 的消息里。
  */
-export type EscalateVerdict = Exclude<HaltVerdict, { readonly kind: "drop" }>
+export type EscalateVerdict = HaltVerdict
 
 export function escalateByWatchdog(ticket: Ticket, now: number, reason: string): EscalateVerdict {
   if (isTerminal(ticket.state)) return { kind: "ignore" }
-  // 投机工单不上报：那等于为一件没人要求的事去打扰人。调用方要单独说明原因。
-  if (ticket.speculative) return { kind: "ignore" }
   return {
     kind: "escalate",
     ticket: { ...ticket, state: "attention", updatedAt: now },
@@ -362,35 +299,6 @@ export function markFailed(ticket: Ticket, now: number, message: string): Ticket
   return applyReport(ticket, { status: "failed", message, at: now })
 }
 
-/* 投机工单 */
-
-/**
- * 把一张投机工单丢掉：进 `dropped`，记下原因。已经结束的原样返回。
- * 删工作树、删排队消息是调用方（host）的事。
- */
-export function dropTicket(ticket: Ticket, now: number, reason: string): Ticket {
-  if (isTerminal(ticket.state)) return ticket
-  return { ...ticket, state: "dropped", updatedAt: now, dropReason: reason }
-}
-
-/**
- * 投机工单是不是超过了时间预算。只看 `open` 的：done 的已经交付了，不再计时。
- * 从派单时算起，不从最近一次活动算——预算是给「这件没人要求的事」的总花销设的上限。
- */
-export function overBudget(ticket: Ticket, now: number, minutes: number): boolean {
-  return ticket.speculative === true && ticket.state === "open" && now - ticket.createdAt > minutes * 60_000
-}
-
-/**
- * 有人接手了这张投机工单（Router 对它 tell）：去掉标记，之后按普通工单对待——
- * 可以提问，汇报会转给 Router。理由留着，看得出它原本是投机的。不是投机工单原样返回。
- */
-export function adoptSpeculative(ticket: Ticket): Ticket {
-  if (!ticket.speculative) return ticket
-  const { speculative: _speculative, ...rest } = ticket
-  return rest
-}
-
 export function stopTicket(ticket: Ticket, now: number): Ticket {
   if (isTerminal(ticket.state)) return ticket
   return { ...ticket, state: "stopped", updatedAt: now }
@@ -398,32 +306,12 @@ export function stopTicket(ticket: Ticket, now: number): Ticket {
 
 /** True when the message must wake the Router instead of waiting. */
 export function isUrgent(status: ReportStatus): boolean {
-  // dropped 从来不投给 Router（见 routeReport），这里只是把它明确排除在「要叫醒」之外。
   return status === "question" || status === "failed" || status === "done"
 }
 
 export function formatReport(ticket: Ticket, message: string, status: ReportStatus): string {
-  if (ticket.speculative && status === "done") {
-    // 唯一会打扰人的投机出口：标清楚这不是用户要的，Router 要把它当成一个提议转述。
-    return [
-      `[${ticket.id}｜${ticket.title}] 提前做好了（没人要求）`,
-      `这是按投机规则在后台提前做的，没有人要求过。理由：${ticket.speculationReason ?? "（派单时没写）"}`,
-      ...(ticket.directory ? [`产出在独立工作树 ${ticket.directory}，没有合并，也没有 push。`] : []),
-      "把它当成一个提议告诉用户，由用户决定要不要；不要当成用户交代的任务已经完成。",
-      "",
-      message,
-    ].join("\n")
-  }
   const label =
-    status === "question"
-      ? "需要你决定"
-      : status === "done"
-        ? "已完成"
-        : status === "failed"
-          ? "失败了"
-          : status === "dropped"
-            ? "已丢弃"
-            : "进展"
+    status === "question" ? "需要你决定" : status === "done" ? "已完成" : status === "failed" ? "失败了" : "进展"
   return [`[${ticket.id}｜${ticket.title}] ${label}`, message].join("\n")
 }
 

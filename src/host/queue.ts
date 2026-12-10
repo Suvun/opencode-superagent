@@ -20,7 +20,7 @@ const DEFAULT_INTERVAL_MS = 2_000
  * 当前正在跑的队列的「提前触发」入口。enqueue 用它把新任务立刻推给下一轮，
  * 不必等满一个 interval。
  */
-let kick: (() => void) | undefined
+const kicks = new WeakMap<object, () => void>()
 
 function describeError(error: unknown): string {
   if (error instanceof Error) return error.message
@@ -33,7 +33,7 @@ function describeError(error: unknown): string {
  */
 export async function enqueue(kv: KV, effect: Effect): Promise<void> {
   await saveEffect(kv, effect)
-  kick?.()
+  kicks.get(kv)?.()
 }
 
 /**
@@ -145,7 +145,7 @@ export function startQueue(ctx: Ctx, options?: { readonly intervalMs?: number })
     }, 0)
   }
 
-  kick = schedule
+  kicks.set(ctx.storage, schedule)
 
   const timer = setInterval(() => {
     void runRound()
@@ -156,7 +156,7 @@ export function startQueue(ctx: Ctx, options?: { readonly intervalMs?: number })
 
   return () => {
     stopped = true
-    if (kick === schedule) kick = undefined
+    if (kicks.get(ctx.storage) === schedule) kicks.delete(ctx.storage)
     clearInterval(timer)
   }
 }

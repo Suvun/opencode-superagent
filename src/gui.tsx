@@ -22,7 +22,6 @@ interface BoardTicket {
   state: string
   updatedAt: number
   needsPerson: boolean
-  speculative?: boolean
 }
 
 interface BoardReceipt {
@@ -31,7 +30,6 @@ interface BoardReceipt {
   source: string
   accepted: boolean
   reason: string
-  wouldSpeculate?: { at: number; reason: string } | null
 }
 
 interface BoardData {
@@ -90,6 +88,7 @@ const stateColor: Record<string, string> = {
   done: "#3fb950",
   failed: "#f85149",
   stopped: "#8b949e",
+  // 只会出现在旧数据里（投机执行已经移除）。
   dropped: "#6e7681",
 }
 
@@ -275,9 +274,6 @@ function Board(props: { directory?: string }) {
                         <Show when={ticket.needsPerson}>
                           <span style={{ color: "#f0883e", "font-size": "11px" }}>需要人</span>
                         </Show>
-                        <Show when={ticket.speculative}>
-                          <span style={{ ...muted, "font-size": "11px" }}>投机</span>
-                        </Show>
                       </div>
                       <div style={{ display: "flex", gap: "8px", "margin-top": "2px" }}>
                         <StateBadge state={ticket.state} />
@@ -302,9 +298,6 @@ function Board(props: { directory?: string }) {
                         <span>{receipt.title}</span>
                       </div>
                       <div style={{ ...muted, "margin-top": "2px" }}>{receipt.reason}</div>
-                      <Show when={receipt.wouldSpeculate}>
-                        <div style={{ color: "#58a6ff", "margin-top": "2px" }}>本会提前做：{receipt.wouldSpeculate?.reason}</div>
-                      </Show>
                     </div>
                   )}
                 </For>

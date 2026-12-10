@@ -12,7 +12,12 @@ import { newEffect, effectID } from "../core/effects.js"
 import { handoffNote, switchRouter } from "../core/routing.js"
 import { ROUTER_AGENT_ID } from "../prompts.js"
 import type { ModelRef } from "./models.js"
-import { DISPATCHER_PERMISSIONS, refreshDispatcherPermissions, withDispatcherPermissions } from "./permissions.js"
+import {
+  cloneRules,
+  DISPATCHER_PERMISSIONS,
+  refreshDispatcherPermissions,
+  withDispatcherPermissions,
+} from "./permissions.js"
 import { enqueue } from "./queue.js"
 import type { Ctx } from "./sessions.js"
 import {
@@ -128,7 +133,7 @@ export async function ensureRouter(ctx: Ctx, options: EnsureRouterOptions = {}):
         id: derived as never,
         title: ROUTER_TITLE,
         agent: ROUTER_AGENT_ID as never,
-        permissions: ROUTER_PERMISSIONS as never,
+        permissions: cloneRules(ROUTER_PERMISSIONS) as never,
         ...(model ? { model: model as never } : {}),
       })
       id = derived
@@ -148,7 +153,7 @@ export async function createRouter(ctx: Ctx, options: EnsureRouterOptions = {}):
   const created = await ctx.session.create({
     title: ROUTER_TITLE,
     agent: ROUTER_AGENT_ID as never,
-    permissions: ROUTER_PERMISSIONS as never,
+    permissions: cloneRules(ROUTER_PERMISSIONS) as never,
     ...(options.model ? { model: options.model as never } : {}),
   })
   return created.id as string

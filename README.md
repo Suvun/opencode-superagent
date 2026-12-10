@@ -42,18 +42,14 @@ Router 会话的 id 由工作区目录哈希派生（`ses_superagent_router_<has
       "package": "./",
       "options": {
         "routerModel": "anthropic/claude-haiku-4-5",
-        "workerModel": "anthropic/claude-sonnet-5",
+        "workerModel": ["anthropic/claude-sonnet-5", "openai/gpt-5.2"],
+        "fallbackModels": ["other-provider/some-model"],
         "maxWorkers": 4,
         "reportLimit": 1200,
         "allowedSenders": ["github:alice", "manual:*"],
-        "isolation": "shared",
         "watchdogModel": "anthropic/claude-haiku-4-5",
         "watchdogIntervalMinutes": 5,
-        "stalledMinutes": 20,
-        "speculation": "off",
-        "speculationRules": ["群里有人反馈 bug 时，静默复现并尝试修复"],
-        "maxSpeculative": 1,
-        "speculativeMinutes": 30
+        "stalledMinutes": 20
       }
     }
   ]
@@ -62,27 +58,28 @@ Router 会话的 id 由工作区目录哈希派生（`ses_superagent_router_<has
 
 | 选项 | 默认 | 说明 |
 |---|---|---|
-| `routerModel` | 宿主默认 | Router 用便宜模型。它只做分派和转述，不值得用最强的 |
-| `workerModel` | 宿主默认 | worker 用强模型，这一层决定产出质量 |
+| `routerModel` | 宿主默认 | Router 用便宜模型。它只做分派和转述，不值得用最强的。可以写成数组，见「模型失败自动切换」 |
+| `workerModel` | 宿主默认 | worker 用强模型，这一层决定产出质量。可以写成数组 |
+| `fallbackModels` | 无 | 三种角色共用的备用模型，接在各自列表后面。只配它也行：平时用宿主默认，默认模型连不上才换 |
+| `failoverAttempts` | 2 | 同一模型连续失败几次后换下一个；限流（429）第一次就换 |
+| `failoverCooldownMinutes` | 10 | 失败的提供商冷却多久，期间新会话和切换都跳过它 |
 | `maxWorkers` | 4 | 同时最多几个任务在跑；满了 `delegate` 会拒绝并列出占用者 |
 | `reportLimit` | 1200 | 汇报投给 Router 时的正文上限，超出截断，全文留在工单里 |
 | `port` | 7419 | 本地 HTTP 服务端口（事件入口 + 面板）；`0` 表示不起 |
 | `host` | `127.0.0.1` | 监听地址。**默认只听本机**，改成 `0.0.0.0` 前先想清楚 |
 | `allowedSenders` | 不限制 | 事件入口放行哪些发件人，写法 `"来源:发件人"` 或 `"来源:*"`。空数组 = 谁都不放行；类型写错按空名单处理。见「事件入口」 |
-| `isolation` | `"shared"` | worker 的工作目录。`"shared"` 共用工作区；`"worktree"` 每张工单一个独立工作树（**未在真实宿主验证**），见下文 |
-| `watchdogModel` | 宿主默认 | Watchdog 会话用的模型。它只读轨迹、催一句，便宜模型够用 |
+| `watchdogModel` | 宿主默认 | Watchdog 会话用的模型。它只读轨迹、催一句，便宜模型够用。可以写成数组 |
 | `watchdogIntervalMinutes` | 5 | 每隔几分钟收集一次信号；`0` 表示不起 Watchdog（不建会话、不叫醒模型），状态监听照常工作。见「Watchdog」 |
 | `stalledMinutes` | 20 | worker 一直在跑、这么久没汇报也没收到新输入，算「卡住了」 |
-| `speculation` | `"off"` | 投机执行：`"off"` 不提、不收；`"observe"` Router 想提前做时只在事件回执上记一笔、不执行；`"auto"` 真的执行。见「投机执行」（**未在真实宿主验证**） |
-| `speculationRules` | `[]` | 人写的投机规则，自然语言，逐条原样交给 Router。**没有规则就没有投机**：规则为空（或类型写错）时 `observe`/`auto` 等同 `off` |
-| `maxSpeculative` | 1 | 同时在跑的投机工单上限。和 `maxWorkers` 分开算：投机不占普通名额，普通派单也不受投机数量影响 |
-| `speculativeMinutes` | 30 | 一张投机工单的时间预算，从派单算起；超了中断 worker、无声丢弃、删工作树 |
+
+旧版本的 `isolation`、`speculation`、`speculationRules`、`maxSpeculative`、`speculativeMinutes` 已经移除（见 BACKLOG「已移除（项目收窄）」）。
+配置里还写着不会报错，启动时日志里提醒一句，然后忽略。
 
 ## 工具
 
 | 工具 | 谁用 | 做什么 |
 |---|---|---|
-| `superagent_delegate` | Router | 派单，立刻返回，不等待。`request` 放用户原话，外部事件传 `trigger_id`，可选 `note`。投机开着时可以 `speculative: true` + `reason`（必须同时有 `trigger_id`） |
+| `superagent_delegate` | Router | 派单，立刻返回，不等待。`request` 放用户原话，外部事件传 `trigger_id`，可选 `note` |
 | `superagent_tickets` | 都能用 | 列出工单 |
 | `superagent_ticket_detail` | 都能用 | 单个工单全文，含汇报原文和投递过的输入 |
 | `superagent_stop_ticket` | Router | 终止工单并中断 worker，如实说明有没有真打断 |
@@ -90,7 +87,7 @@ Router 会话的 id 由工作区目录哈希派生（`ses_superagent_router_<has
 | `superagent_pause` | Router | 全局暂停/恢复派单与投递 |
 | `superagent_health` | 都能用 | 并发占用、队列积压、失败投递、是否需要人 |
 | `superagent_retry_dead` | Router | 重发 5 次后放弃的投递 |
-| `superagent_report` | worker | 汇报：`progress` / `question` / `done` / `failed`，投机任务另有 `dropped`（且不能 `question`） |
+| `superagent_report` | worker | 汇报：`progress` / `question` / `done` / `failed` |
 | `superagent_router` | 除 worker 外 | 查看、新建或更换 Router 会话（`status` / `new` / `adopt`）；Watchdog 只能 `status` |
 | `superagent_worker_trace` | 除 worker 外 | 一张工单的 worker 最近几条消息的摘要（默认 8 条、最多 20，每条正文前 300 字），加上它现在是 idle/busy/retry、持续多久 |
 | `superagent_escalate` | 只有 Watchdog | 把一张没结束的工单拉到 `attention` 并叫醒现在的 Router，附上原因 |
@@ -196,6 +193,24 @@ Router 自己判断：说的是已有工单那件事，就 `tell` 过去；是�
 
 ## 几个不只是接线的地方
 
+**模型失败自动切换。**
+宿主遇到连不上、超时、限流、5xx 会**无限重试同一个模型**，不报失败。worker、Router、Watchdog 用的是同一家提供商的话，
+它一坏三者一起卡住，也就没人能把「卡住了」告诉你。所以插件挂在宿主的 `retry` 钩子上：
+本工作区的 worker / Router / Watchdog 在同一模型上连续失败 `failoverAttempts` 次（限流第一次），
+就 `switchModel` 到候选列表里下一个**不同提供商**、且不在冷却的模型，并让宿主立刻重试；失败的那家冷却
+`failoverCooldownMinutes` 分钟，期间新派的单也跳过它。鉴权失败、请求本身有错不换（换了也救不了，该让人知道）。
+候选都用不了时不动宿主的重试，交给 Watchdog 的 `retrying` 信号。用户自己开的会话不碰。
+`superagent_health` 的 `failover` 里看得到候选、冷却中的提供商和最近几次切换。
+只按提供商 id 区分：两个 id 不同但走同一个中转地址的提供商，换过去照样失败，再过门槛会接着往下换——候选里最好放一个走别的线路的。
+2026-12-10 在真实宿主上验过：换模型后下一次尝试就用新模型。
+
+**调度会话动手的工具闸。**
+Router / Watchdog 的权限规则里有 `shell`/`edit`/`subagent` 等 deny，但宿主把用户全局配置里的规则追加在 agent 规则**后面**，
+后面的盖前面的：全局里写了 `subagent general allow`，只挂了 `super-router` agent、没有会话级规则的会话就真能开子代理改文件（实测过）。
+所以插件还把宿主的 `shell`/`edit`/`write`/`execute`/`subagent` 等内置工具包了一层：调用方的 agent 是 `super-router`/`super-watchdog`，
+或者会话是现在的 / 换下来的 Router、Watchdog，就直接返回拒绝，不执行。判断出错时放行（权限规则仍在第一道）。
+`superagent_health` 的 `dispatcher_guard` 列出实际包上了哪些工具。2026-12-10 在真实宿主上验过：模型发起的 subagent 调用被拒，拒绝原因能传到模型。
+
 **投递是持久队列，不是一次调用。**
 `report` / `tell` / 恢复消息都先落盘成 Effect，再由 2 秒一轮的队列真的送进会话。失败按 2s→4s→8s→16s→60s 退避重试，
 5 次放弃。放弃的**不删除**，留在存储里给 `superagent_health` 看。暂停时队列挂起，不投也不丢。
@@ -218,6 +233,15 @@ Router 自己判断：说的是已有工单那件事，就 `tell` 过去；是�
 **重启后会续跑。**
 启动时扫描 `open` 状态的工单：worker 会话还在就投一条「进程重启过，接着做」；会话没了就标 failed。
 `attention`（等人拍板）的不恢复——自动唤醒等于替人做了决定。
+
+**每个工作区的数据是隔开的。**
+宿主给插件的存储是**整个插件一份**，而 `setup` 是每个打开的目录各跑一遍。所以插件自己给所有键加了一个由目录派生的前缀
+（`src/host/scope.ts`）：工单、投递队列、回执、「谁是 Router」、暂停状态都是每个工作区各一份。
+不隔开的后果实际发生过：两个工作区的面板显示同一批工单；各起一套队列、恢复扫描、空闲钩子和 Watchdog 作用在同一批工单上；
+后加载的目录从存储里读到别人的 Router，把它当成自己的并「归回当前项目」——一个用了一天的 Router 会话被搬进了另一个项目。
+隔离之前写下的记录混在不带前缀的键下：每个工作区第一次启动时把 worker 会话在自己目录里的工单（和它们的排队消息）认领过来，
+认不出主人的留在原处不再读。旧的 Router 指针不认领，各工作区从自己派生的 Router 重新开始。
+**未在真实宿主验证**（假宿主上测了多工作区共用存储的情形）。已知认领不到的：旧版本按工单隔离工作目录时派出的工单（它的会话目录不是工作区目录）。
 
 **Router 结构上不能动手。**
 `shell` / `edit` / `execute` / `subagent` 四个权限动作直接 deny，不是靠提示词劝。
@@ -279,8 +303,7 @@ worker 停下时工单还是 `open`，说明它没用 `report` 收尾：第一�
 | `undelivered` | 工单带 `deliveryFailure`（不管结束没有） |
 | `queue-stuck` | 没暂停，却有未死的消息到期超过 5 分钟还没投出去 |
 
-暂停时只报 `undelivered`：暂停是人的决定，那段时间不动是正常的。投机工单不报 `stalled`/`retrying`，
-`undelivered` 也只报 `done` 的那条（见「投机执行」）。同一个信号 30 分钟内不重复报，消失过再出现的立刻报。
+暂停时只报 `undelivered`：暂停是人的决定，那段时间不动是正常的。同一个信号 30 分钟内不重复报，消失过再出现的立刻报。
 **没有新信号就什么都不做，不叫醒模型。**有才建（或复用）Watchdog 会话，投一条摘要：每个信号一行，
 不内联汇报全文。会话 id 由宿主生成并存进存储，存的会话没了就重建——不用派生的固定 id，因为那种会话在根提交被改写后
 会挂在旧项目下找不到（Router 踩过）。
@@ -326,48 +349,13 @@ Watchdog 和 Router 一样 deny `shell` / `edit` / `execute` / `subagent`，只�
 对 `done`/`failed` 的工单 `tell`，工单重新打开，worker 在原来的会话里接着做，之前的上下文还在。
 `stopped` 不行——那是人的决定，要接着做得重新派单。续跑**不检查并发上限**。
 
-**工作目录：默认共用，可选按工单隔离。**
-默认（`isolation: "shared"`）所有 worker 在同一个工作区里干活。提示词明确禁止切分支、`git stash`/`reset`/`checkout`
+**工作目录：所有 worker 共用一个工作区。**
+所有 worker 在同一个工作区里干活。提示词明确禁止切分支、`git stash`/`reset`/`checkout`
 掉别人的改动，只改和自己任务有关的文件、只 `add` 自己的文件——同一个检出里切分支会互相踩。
-`isolation: "worktree"` 时每张工单通过宿主的 `ctx.worktree.create` 建一个独立工作树，worker 会话建在里面，
-工单记下 `directory`。建不出来派单直接失败，不退回共用目录（悄悄不隔离比派不出去更糟）。
-完成后工作树**不自动清理**，合并回主工作区要人来做。这个模式**未在真实宿主验证**，所以没设为默认。
+worker 之间的隔离是**上下文**隔离（每张工单一个独立会话），不是文件系统隔离。
 
-**投机执行：没人要求，先在后台试着做。默认关。**
-对应论文 3.4 节「提前行动」。人在 `speculationRules` 里写规则（「群里有人反馈 bug 时，静默复现并尝试修复」），
-Router 收到一条外部事件，如果它**不是**对 Router 的明确请求、但命中了某条规则，就可以
-`superagent_delegate({ trigger_id, speculative: true, reason })`。只对外部事件成立：不带 `trigger_id` 一律拒，
-用户当面说的话永远不是投机。规则原文逐条追加在 Router 系统提示词后面，事件消息结尾也多一句怎么用；
-`speculation` 是 `off` 或没有规则时一个字都不提，带 `speculative: true` 的派单被拒。
-
-三档：`off` 什么都不做；`observe` Router 照常调用，但系统**不执行**，只在那条事件的回执上记一笔「本会提前做」
-（含理由，面板上看得到），回复 Router「观察模式：已记录，没有执行」——先看它会在什么时候动手，再决定要不要放开；
-`auto` 真的执行。
-
-`auto` 下的投机工单：
-- **强制独立工作树**，不管 `isolation` 配的是什么：产出必须能整体丢掉。建不出来就拒，不退回共用目录。
-- **独立名额** `maxSpeculative`（默认 1），和 `maxWorkers` 分开算。投机绝不挤占人明确要求的任务。
-- worker 会话的权限是普通 worker 那份**后面**再加两条 deny：`shell` 的 `git push*` 和 `gh *`。顺序不能反（后面的盖前面的）。
-  派单说明另有一节：没人要求你做；只在自己的工作树里动；不 push、不开 PR、不在任何地方留言；不问人；
-  能确认问题并找到**简单**修复才算有结果；要产品决定、改公共接口、方向不明就报 `dropped`。
-- **无声丢弃**。新增汇报状态和终态 `dropped`：没有值得交付的东西。`progress` 只记录不转；`question` 不收
-  （回复让它报 `dropped` 写明原因）；`failed` 和 `dropped` 都让工单进 `dropped`、删掉工作树，不叫醒 Router、不投 notice。
-  只有 `done` 会打扰人：叫醒 Router，标题「提前做好了（没人要求）」，带理由和工作树位置，Router 把它当成一个提议转述。
-  普通工单报 `dropped` 被拒——人要求的事，结果必须有人知道。
-- 没汇报就停：第一次照常催，再犯直接 `dropped` + 删工作树，不上报；异常停住同样。
-  超过 `speculativeMinutes`：中断 worker、`dropped`、删工作树。预算在 Watchdog 的 tick 里顺带查（最多晚一个间隔）；
-  `watchdogIntervalMinutes: 0` 时单独起一个每分钟一次、只查预算的定时器。投机工单不产生 Watchdog 信号，Watchdog 也不能 `escalate` 它。
-  重启后 `open` 的投机工单不续跑，直接 `dropped`。删工作树失败只记日志，工单照样是 `dropped`。
-- **被人接手就转正**。Router 对投机工单 `tell`（`open`/`done`/`failed` 都行）说明有人要了：去掉标记，之后按普通工单对待
-  （可以提问，汇报转给 Router），并用 `session.update` 把 worker 会话的权限换回普通 worker 的；换不成只记日志，
-  tell 的回复里会说明。Watchdog 的 `tell` 不算接手。`dropped` 的不能 tell（工作树没了），要重新派单——
-  这时同一条事件可以再用 `trigger_id` 派一次，但只能不标投机。`stop_ticket` 停投机工单时一并删工作树。
-- 看得出来：`tickets` 标「投机：没人要求」、`ticket_detail` 有 `speculative`、`health` 有一段 `speculation`
-  （模式、实际生效的模式、规则条数、在跑几张、上限）、面板工单项有 `speculative`，换 Router 时的交接说明也标出来。
-
-局限：**全部未在真实宿主验证**。它靠工作树隔离和权限规则兜底，这两样都没实测；`git push*` 盖不住
-`git -C dir push` 这类换写法的命令，只能靠提示词。目前事件只能手动往 `/trigger` 投，没有 IM/GitHub 适配器，
-能拿来投机的信号很少。Router 模型会不会按规则克制地用它，没观察过——所以先用 `observe` 看。
+**旧数据。** 存储里可能还留着旧版本写下的工单：带 `speculative` / `speculationReason` / `directory` 字段，或者状态是 `dropped`。
+多出来的字段直接忽略；`dropped` 按终态对待——不收汇报、不收补话、不占并发名额，也不挡同一条事件重新派单。
 
 ## 结构
 
@@ -375,7 +363,7 @@ Router 收到一条外部事件，如果它**不是**对 Router 的明确请求�
 src/
 ├── core/           纯领域逻辑，不含任何 OpenCode API
 │   ├── types.ts    Ticket / Input / 状态
-│   ├── tickets.ts  状态迁移、去重指纹、恢复说明、没汇报就停 / 停住了 / Watchdog 上报的判定、投机工单的汇报去向与预算
+│   ├── tickets.ts  状态迁移、去重指纹、恢复说明、没汇报就停 / 停住了 / Watchdog 上报的判定
 │   ├── effects.ts  投递队列的退避与到期选择、投递 id
 │   ├── routing.ts  谁是 Router：切换规则、汇报投给谁、交接说明
 │   ├── watchdog.ts Watchdog 的信号、冷却、投给它的摘要
@@ -391,8 +379,6 @@ src/
 │   ├── watch.ts    worker 空闲处理（没汇报就停）
 │   ├── activity.ts 会话状态监听（中断/模型失败后停住）、worker 轨迹摘要
 │   ├── watchdog.ts Watchdog 会话：定时收集信号、有新的才叫醒
-│   ├── workspace.ts 按工单建工作树
-│   ├── speculation.ts 投机工单的收尾：无声丢弃（删排队消息、删工作树）、时间预算、接手后恢复权限
 │   ├── server.ts   本地 HTTP：/trigger、/、/api/board、/health
 │   └── models.ts   `provider/model` 解析
 ├── prompts.ts      Router、worker、Watchdog 的提示词
@@ -412,4 +398,4 @@ pnpm test
 端到端那条链（派单→worker 跑→汇报→Router 醒）在真实模型上跑通过一次（2026-12-09，见 [BACKLOG.md](./BACKLOG.md)），
 但那是这次改动之前的代码。仍未在真实宿主上验证的：`tell` 用 `steer` 的投递时机、空闲钩子（没汇报就停）、
 状态监听与 Watchdog（`ctx.event.subscribe`、`session.context`）、
-`isolation: "worktree"`、队列的退避/暂停路径、`create({model})` 是否真钉住 worker 的模型、投机执行。
+队列的退避/暂停路径、`create({model})` 是否真钉住 worker 的模型。

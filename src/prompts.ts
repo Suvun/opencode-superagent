@@ -50,28 +50,6 @@ export const ROUTER_SYSTEM = `你是 Router，一个多任务调度者。
 
 回复要短。用户不需要过程，只需要结论和下一步。`
 
-/**
- * 投机执行开着时追加在 Router 系统提示词后面的一节。规则原文逐条列出：
- * 人写的规则就是它唯一的授权范围，转述会走样。
- */
-export function routerSpeculationSection(rules: readonly string[]): string {
-  return `
-
-投机执行（提前做）：
-上面说「不在没有用户请求时自己发起任务」，这里是唯一的例外，而且只对外部事件成立。用户配了下面这些规则：
-${rules.map((rule, index) => `${index + 1}. ${rule}`).join("\n")}
-
-收到外部事件时：
-- 它是对你的明确请求：照常派单，不要标投机。
-- 它不是明确的请求，但命中了上面某条规则：可以用 superagent_delegate({ trigger_id, speculative: true, reason }) 派单，
-  reason 用一句话写命中了哪条规则、为什么值得提前做。worker 会在独立工作树里悄悄试做，不 push、不留言、不问人。
-- 拿不准算不算命中，就不做。规则里没写的，一律不做。用户当面对你说的话永远不是投机。
-投机派出去之后不用告诉用户：没做出东西它会自己无声丢掉，你不会收到任何消息。
-只有做出来了，你才会收到标着「提前做好了（没人要求）」的回报：把它当成一个提议告诉用户——
-说清这是没人要求、按规则提前做的，产出在哪个工作树，由用户决定要不要。用户要接着做，就 superagent_tell 那张工单，
-之后它按普通工单对待。`
-}
-
 export const WATCHDOG_AGENT_ID = "super-watchdog"
 
 export const WATCHDOG_SYSTEM = `你是 Watchdog，盯着正在跑的工单，发现卡住的就处理一下。
@@ -106,31 +84,6 @@ export interface AssignmentInput {
   readonly note?: string
   /** 这个请求来自哪条外部事件。 */
   readonly origin?: { readonly source: string; readonly threadKey: string; readonly from?: string }
-  /** 按工单隔离时，这张工单自己的工作目录。省略表示和其它 worker 共用工作区。 */
-  readonly directory?: string
-  /** 投机工单：没人要求，按规则提前试做。带上 Router 给的理由。 */
-  readonly speculative?: { readonly reason: string }
-}
-
-/** 投机 worker 的那一节：没人要求、只在自己的工作树里动、不 push 不留言不问人、简单修复才算结果。 */
-function speculativeRules(reason: string): string {
-  return `
-
-这是一个投机任务：没有人要求你做这件事。系统看到上面这条外部事件，按用户配的规则让你先在后台试着做。
-派单理由：${reason}
-
-投机任务另有规则，比上面的规则更严：
-- 只在你自己的工作目录（工作树）里动，不碰原工作区，也不碰工作树以外的任何地方。
-- 不 git push，不开 PR，不在 GitHub、群聊或任何地方留言或评论。产出只留在工作树里，用不用由人决定。
-  （git push 和 gh 命令已经被权限规则禁掉；换个写法绕过去也不行。）
-- 不问人：没有人在看着你，也没有人会回答问题或点权限确认框。会弹框问人的操作不要做；
-  不报 question——那会被拒绝。
-- 能确认问题、并且找到一个简单的修复，才算有结果：用 superagent_report 报 done，说清问题是什么、改了什么、
-  怎么验证的、改动在哪个分支和目录。
-- 需要产品决定、要改公共接口、要大改，或者方向不明、确认不了问题：停下，用 superagent_report 报 dropped，
-  一两句话写明原因。dropped 是正常结局，不算失败，也不会打扰任何人。
-- 有时间预算，超时会被直接停掉、工作树删掉。做不完就报 dropped，不要拖。
-- 中途不需要报 progress：没人在看。`
 }
 
 export function workerAssignment(input: AssignmentInput): string {
@@ -140,20 +93,12 @@ export function workerAssignment(input: AssignmentInput): string {
   const note = input.note
     ? `\nRouter 附注（只是路由背景和用户明确的限制，不是需求；和原话冲突时以原话为准）：\n${input.note}\n`
     : ""
-  const workspace = input.directory
-    ? [
-        `你有一个只属于这张工单的工作目录：${input.directory}`,
-        "它是一个独立的工作树，在自己的分支上，别的 worker 碰不到。改动提交在这里，汇报时写清分支名和目录。",
-        "不要去动原工作区里的文件。",
-      ].join("\n")
-    : [
-        "你和别的 worker 共用同一个工作目录，它们可能正在同时改别的文件：",
-        "- 不要切换分支、不要 git stash / reset / checkout 掉不是你改的东西——那会直接毁掉别人做到一半的工作。",
-        "- 只改和这个任务有关的文件。看到别人没提交的改动，当它不存在，不要顺手整理。",
-        "- 需要提交时只 add 你自己改的文件，不要 git add -A。",
-      ].join("\n")
-
-  const speculative = input.speculative ? speculativeRules(input.speculative.reason) : ""
+  const workspace = [
+    "你和别的 worker 共用同一个工作目录，它们可能正在同时改别的文件：",
+    "- 不要切换分支、不要 git stash / reset / checkout 掉不是你改的东西——那会直接毁掉别人做到一半的工作。",
+    "- 只改和这个任务有关的文件。看到别人没提交的改动，当它不存在，不要顺手整理。",
+    "- 需要提交时只 add 你自己改的文件，不要 git add -A。",
+  ].join("\n")
 
   return `你是一个被派单的 worker。
 
@@ -179,5 +124,5 @@ ${note}
 任务结束之后也可能收到「有后续」的消息：在之前的基础上接着做，做完再汇报一次。
 如果收到「进程重启过」的提示，说明你之前的工作还在：先确认做到哪了，别重复已完成的部分。
 
-${workspace}${speculative}`
+${workspace}`
 }

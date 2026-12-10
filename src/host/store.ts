@@ -15,7 +15,11 @@ export interface KV {
   get(key: string): Promise<unknown>
   set(key: string, value: unknown): Promise<void>
   remove(key: string): Promise<void>
-  scan(options: { prefix: string }): Promise<{ entries: readonly { key: string; value: unknown }[] }>
+  scan(options: {
+    prefix: string
+    after?: string
+    limit?: number
+  }): Promise<{ entries: readonly { key: string; value: unknown }[]; next?: string }>
 }
 
 const TICKET_PREFIX = "ticket/"
@@ -43,10 +47,17 @@ function isEffect(value: unknown): value is Effect {
 }
 
 async function scanAll<T>(kv: KV, prefix: string, guard: (value: unknown) => value is T): Promise<T[]> {
-  const page = await kv.scan({ prefix })
   const out: T[] = []
-  for (const entry of page.entries) {
-    if (guard(entry.value)) out.push(entry.value)
+  let after: string | undefined
+  // 宿主的 scan 是分页的。只读第一页的话，记录一多，排在后面的工单和排队消息就凭空「不存在」了。
+  // 上限只是防翻页游标出毛病时转不出来。
+  for (let page = 0; page < 1_000; page += 1) {
+    const result = await kv.scan({ prefix, ...(after !== undefined ? { after } : {}) })
+    for (const entry of result.entries) {
+      if (guard(entry.value)) out.push(entry.value)
+    }
+    if (result.next === undefined || result.entries.length === 0) break
+    after = result.next
   }
   return out
 }
@@ -107,11 +118,6 @@ export interface TriggerReceipt {
   readonly at: number
   readonly accepted: boolean
   readonly reason: string
-  /**
-   * 观察模式下 Router 想对这条事件投机、系统没有执行：记下它什么时候、为什么想动手，
-   * 让人先看它会在什么时候出手，再决定要不要放开。
-   */
-  readonly wouldSpeculate?: { readonly at: number; readonly reason: string }
 }
 
 function isReceipt(value: unknown): value is TriggerReceipt {
@@ -135,17 +141,6 @@ export async function saveReceipt(kv: KV, receipt: TriggerReceipt): Promise<void
 }
 
 /** 最近的事件回执，新的在前。保留窗口由调用方决定。 */
-/**
- * 在一条事件的回执上记一笔「本会提前做」。回执不在了（过了保留期）返回 false。
- * 同一条事件被记多次只留最后一次：它说明的是「这条事件 Router 会动手」，不是动手了几次。
- */
-export async function markWouldSpeculate(kv: KV, key: string, record: { at: number; reason: string }): Promise<boolean> {
-  const value = await kv.get(receiptKey(key))
-  if (!isReceipt(value)) return false
-  await kv.set(receiptKey(key), { ...value, wouldSpeculate: { at: record.at, reason: record.reason } } as never)
-  return true
-}
-
 export async function listReceipts(kv: KV): Promise<TriggerReceipt[]> {
   const receipts = await scanAll(kv, RECEIPT_PREFIX, isReceipt)
   return receipts.sort((a, b) => b.at - a.at)

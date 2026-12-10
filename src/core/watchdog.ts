@@ -6,7 +6,7 @@
  * 信号只有四种，都是程序能确定的事实，不猜「方向偏没偏」——那是 Watchdog 读轨迹之后的判断。
  */
 import { isDead, type Effect } from "./effects.js"
-import { deliveryMatters, type Ticket } from "./types.js"
+import type { Ticket } from "./types.js"
 
 export type ActivityStatus = "idle" | "busy" | "retry"
 
@@ -70,8 +70,7 @@ export function collectSignals(input: CollectInput): Signal[] {
 
   for (const ticket of input.tickets) {
     // 送不到的消息不管暂停与否、工单结束与否都要报：它不会自己好，而且暂停期间也没人会去看队列。
-    // 投机工单例外：只有「提前做好了」那条（工单已是 done）是要送给人的，别的没送到不值得叫醒谁。
-    if (ticket.deliveryFailure && deliveryMatters(ticket)) {
+    if (ticket.deliveryFailure) {
       signals.push({
         kind: "undelivered",
         // 带上那条消息的 id：重发之后又死了一条别的，是一件新的事。
@@ -84,8 +83,6 @@ export function collectSignals(input: CollectInput): Signal[] {
 
     // 暂停是人的决定，那段时间不动是正常的，别的都不报。
     if (input.paused || ticket.state !== "open") continue
-    // 投机工单卡住、重试都不报：不值得为没人要求的工作叫醒一个模型。时间预算到了它会被丢掉。
-    if (ticket.speculative) continue
     const activity = input.activity.get(ticket.workerSessionID)
     if (!activity) continue
 

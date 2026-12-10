@@ -12,7 +12,6 @@ import { reportTarget } from "../core/routing.js"
 import { onWorkerIdle } from "../core/tickets.js"
 import { enqueue } from "./queue.js"
 import type { Ctx } from "./sessions.js"
-import { settleDropped } from "./speculation.js"
 import { findByWorkerSession, getRouterRecord, listEffects, saveTicket } from "./store.js"
 
 /** 钩子入参里我们用到的部分。`background` 是还在跑的后台工作，每项都带所属会话。 */
@@ -21,21 +20,12 @@ export interface IdleInput {
   readonly background: ReadonlyArray<{ readonly sessionID: string }>
 }
 
-export type IdleOutcome = "not-a-worker" | "busy" | "pending-input" | "ignored" | "nudged" | "escalated" | "dropped"
+export type IdleOutcome = "not-a-worker" | "busy" | "pending-input" | "ignored" | "nudged" | "escalated"
 
-/** 空闲钩子处理过一个 worker 的这次空闲时通知谁：状态监听（`activity.ts`）靠它避免同一次空闲处理两遍。 */
-export interface IdleListener {
-  markHandled(sessionID: string): void
-}
-
-export async function handleWorkerIdle(ctx: Ctx, input: IdleInput, listener?: IdleListener): Promise<IdleOutcome> {
+export async function handleWorkerIdle(ctx: Ctx, input: IdleInput): Promise<IdleOutcome> {
   // 这个钩子对所有会话都会触发（包括 Router 和用户自己的会话），先认出是不是 worker。
   const ticket = await findByWorkerSession(ctx.storage, input.sessionID)
   if (!ticket) return "not-a-worker"
-  // 不管下面判成什么（后台还在跑、有消息在路上、催一次……），这次空闲都归钩子管了：
-  // 钩子来过说明是正常收尾，不是被中断或模型失败，状态监听不该再当成「停住了」上报。
-  listener?.markHandled(input.sessionID)
-
   // 它自己起的 shell / 子代理还在跑：跑完会把它叫醒，钩子会再来一次，现在不算停。
   // 子代理留下的后台工作只会叫醒子代理，和这个会话停没停无关，所以只看自己名下的。
   if (input.background.some((job) => job.sessionID === input.sessionID)) return "busy"
@@ -48,11 +38,6 @@ export async function handleWorkerIdle(ctx: Ctx, input: IdleInput, listener?: Id
   const now = Date.now()
   const verdict = onWorkerIdle(ticket, now)
   if (verdict.kind === "ignore") return "ignored"
-  // 投机工单催过还不汇报：不上报，直接丢掉并删工作树。没有要入队的消息，也就没有要回滚的。
-  if (verdict.kind === "drop") {
-    await settleDropped(ctx, verdict.ticket)
-    return "dropped"
-  }
 
   await saveTicket(ctx.storage, verdict.ticket)
   try {
@@ -83,10 +68,10 @@ export async function handleWorkerIdle(ctx: Ctx, input: IdleInput, listener?: Id
  * 挂上钩子，返回摘除函数。钩子里任何异常都吞掉并记日志：
  * 它跑在宿主的会话收尾路径上，抛出去会影响一个和我们无关的会话。
  */
-export async function watchWorkers(ctx: Ctx, listener?: IdleListener): Promise<() => Promise<void>> {
+export async function watchWorkers(ctx: Ctx): Promise<() => Promise<void>> {
   const registration = await ctx.session.hook("experimental.idle", async (input) => {
     try {
-      await handleWorkerIdle(ctx, input as unknown as IdleInput, listener)
+      await handleWorkerIdle(ctx, input as unknown as IdleInput)
     } catch (error) {
       console.error("[superagent] 处理 worker 空闲时出错：", error instanceof Error ? error.message : String(error))
     }

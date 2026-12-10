@@ -1,11 +1,9 @@
 /**
  * 进程重启后的工单恢复：worker 会话还在就投一条续跑说明，不在就把工单标失败。
- * 投机工单不续跑，直接丢掉。
  */
 import { effectID, newEffect, type Effect } from "../core/effects.js"
-import { dropTicket, markFailed, resumeNote } from "../core/tickets.js"
+import { markFailed, resumeNote } from "../core/tickets.js"
 import type { Ctx } from "./sessions.js"
-import { settleDropped } from "./speculation.js"
 import { openTickets, saveTicket } from "./store.js"
 
 function describeError(error: unknown): string {
@@ -27,24 +25,14 @@ function isNotFound(error: unknown): boolean {
 export async function recoverTickets(
   ctx: Ctx,
   enqueue: (effect: Effect) => Promise<void>,
-): Promise<{ resumed: number; failed: number; dropped: number }> {
+): Promise<{ resumed: number; failed: number }> {
   const tickets = (await openTickets(ctx.storage)).filter((ticket) => ticket.state === "open")
 
   let resumed = 0
   let failedCount = 0
-  let dropped = 0
 
   for (const ticket of tickets) {
     try {
-      // 投机工单不续跑：重启后再花钱接着做一件没人要求的事不划算。不管会话在不在，直接丢掉、删工作树。
-      if (ticket.speculative) {
-        // 宿主没重启、只是插件重新加载的话，worker 可能还在跑：先停掉它。
-        await ctx.session.interrupt({ sessionID: ticket.workerSessionID as never }).catch(() => {})
-        await settleDropped(ctx, dropTicket(ticket, Date.now(), "进程重启过，投机工单不续跑"))
-        dropped += 1
-        continue
-      }
-
       let alive = true
       try {
         await ctx.session.get({ sessionID: ticket.workerSessionID as never })
@@ -83,5 +71,5 @@ export async function recoverTickets(
     }
   }
 
-  return { resumed, failed: failedCount, dropped }
+  return { resumed, failed: failedCount }
 }

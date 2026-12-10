@@ -17,10 +17,9 @@ import {
 import { WATCHDOG_AGENT_ID } from "../prompts.js"
 import type { ActivityView } from "./activity.js"
 import type { ModelRef } from "./models.js"
-import { DISPATCHER_PERMISSIONS } from "./permissions.js"
+import { cloneRules, DISPATCHER_PERMISSIONS } from "./permissions.js"
 import { enqueue } from "./queue.js"
 import type { Ctx } from "./sessions.js"
-import { dropOverBudget } from "./speculation.js"
 import { getWatchdogRecord, isPaused, listEffects, listTickets, saveWatchdogRecord } from "./store.js"
 
 export const WATCHDOG_TITLE = "⚡ Super Watchdog"
@@ -35,17 +34,10 @@ export const WATCHDOG_PERMISSIONS = [...DISPATCHER_PERMISSIONS]
 export interface WatchdogOptions {
   readonly activity: ActivityView
   readonly thresholds: Thresholds
-  readonly model?: ModelRef
+  /** 建 Watchdog 会话时用的模型。给函数的话每次建会话时现取（模型失败切换会让首选变化）。 */
+  readonly model?: ModelRef | (() => ModelRef | undefined)
   readonly cooldownMs?: number
-  /**
-   * 投机工单的时间预算（分钟）。给了就在每次 tick 里顺带检查超时的投机工单；
-   * 不给（投机没开）就不查。
-   */
-  readonly speculativeMinutes?: number
 }
-
-/** Watchdog 不起（间隔为 0）时，投机预算检查自己的定时间隔。 */
-export const BUDGET_CHECK_MS = 60_000
 
 export type TickOutcome =
   | { readonly kind: "quiet"; readonly signals: number }
@@ -81,7 +73,7 @@ async function ensureWatchdogSession(ctx: Ctx, stored: string | undefined, model
   const created = await ctx.session.create({
     title: WATCHDOG_TITLE,
     agent: WATCHDOG_AGENT_ID as never,
-    permissions: WATCHDOG_PERMISSIONS as never,
+    permissions: cloneRules(WATCHDOG_PERMISSIONS) as never,
     ...(model ? { model: model as never } : {}),
   })
   return created.id as string
@@ -89,15 +81,6 @@ async function ensureWatchdogSession(ctx: Ctx, stored: string | undefined, model
 
 /** 跑一次：收集 → 过滤 → 有新的才建会话、投消息。异常抛给调用方（定时器那边只记日志）。 */
 export async function watchdogTick(ctx: Ctx, options: WatchdogOptions, now = Date.now()): Promise<TickOutcome> {
-  // 先丢超时的投机工单，再收集信号：丢掉的不该再出现在信号里。
-  // 这一步出错不能连累信号——它们是两件事。
-  if (options.speculativeMinutes) {
-    try {
-      await dropOverBudget(ctx, options.speculativeMinutes, now)
-    } catch (error) {
-      console.error("[superagent] 检查投机工单的时间预算时出错：", error instanceof Error ? error.message : String(error))
-    }
-  }
   const signals = await currentSignals(ctx, options, now)
   const record = await getWatchdogRecord(ctx.storage)
   const { fresh, reported } = freshSignals(signals, record.reported, now, options.cooldownMs ?? DEFAULT_COOLDOWN_MS)
@@ -110,7 +93,8 @@ export async function watchdogTick(ctx: Ctx, options: WatchdogOptions, now = Dat
     return { kind: "quiet", signals: signals.length }
   }
 
-  const sessionID = await ensureWatchdogSession(ctx, record.sessionID, options.model)
+  const model = typeof options.model === "function" ? options.model() : options.model
+  const sessionID = await ensureWatchdogSession(ctx, record.sessionID, model)
   // 会话先记下来：就算下面入队失败，下次也不会再建一个。
   if (sessionID !== record.sessionID) await saveWatchdogRecord(ctx.storage, { ...record, sessionID })
 
@@ -141,9 +125,6 @@ export interface WatchdogHandle {
 /**
  * 起定时器。`intervalMinutes` 为 0 时不起：不建会话，也不叫醒任何东西
  * （状态监听照常工作，那一块不依赖这里）。tick 里的异常只记日志。
- *
- * 投机预算检查跟着 tick 跑（最多晚一个间隔）；间隔为 0 时 tick 不跑，但预算还得有人查——
- * 投机工单是没人看着的，超时不丢就会一直烧钱——所以单独起一个每分钟一次、只查预算的定时器。
  */
 export function startWatchdog(ctx: Ctx, options: WatchdogOptions & { readonly intervalMinutes: number }): WatchdogHandle {
   let running = false
@@ -161,23 +142,7 @@ export function startWatchdog(ctx: Ctx, options: WatchdogOptions & { readonly in
     }
   }
 
-  if (options.intervalMinutes <= 0) {
-    if (!options.speculativeMinutes) return { enabled: false, tick: async () => undefined, stop: () => {} }
-    const minutes = options.speculativeMinutes
-    let checking = false
-    const budget = setInterval(() => {
-      if (checking) return
-      checking = true
-      dropOverBudget(ctx, minutes, Date.now())
-        .catch((error) => {
-          console.error("[superagent] 检查投机工单的时间预算时出错：", error instanceof Error ? error.message : String(error))
-        })
-        .finally(() => {
-          checking = false
-        })
-    }, BUDGET_CHECK_MS)
-    return { enabled: false, tick: async () => undefined, stop: () => clearInterval(budget) }
-  }
+  if (options.intervalMinutes <= 0) return { enabled: false, tick: async () => undefined, stop: () => {} }
   const timer = setInterval(() => {
     void tick()
   }, options.intervalMinutes * 60_000)

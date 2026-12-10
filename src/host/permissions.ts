@@ -19,7 +19,7 @@ import type { Ctx } from "./sessions.js"
 import { getPermissionsVersion, savePermissionsVersion } from "./store.js"
 
 /** 规则表每改一次加一。读不到会话现有规则时，靠它判断要不要重写。 */
-export const PERMISSIONS_VERSION = 3
+export const PERMISSIONS_VERSION = 4
 
 export interface PermissionRule {
   readonly action: string
@@ -28,11 +28,33 @@ export interface PermissionRule {
 }
 
 /**
- * 只读、不改变任何东西的动作。名字取自宿主内置 agent 的规则表（explore 那一份），
- * `browser` 和 `skill` 是实测撞出来的：它们都是「看」的能力——浏览页面、加载一份技能说明，
- * 不改本机文件也不执行命令，调度者用它们是合理的，不该每次都弹框。
+ * 交给宿主之前先拷一份。宿主会**就地改**传进去的规则数组（把全局配置里的规则追加在后面），
+ * 而插件模块在所有工作区之间是同一份——直接传模块里的常量，每加载一个工作区规则表就长一截，
+ * 之后用这个常量建的会话也带着那些追加进来的规则。实际见过 Watchdog 的规则表里同一组规则重复了四遍。
  */
-const READ_ONLY_ACTIONS = ["read", "glob", "grep", "webfetch", "websearch", "question", "browser", "skill"] as const
+export function cloneRules(rules: readonly PermissionRule[]): PermissionRule[] {
+  return rules.map((rule) => ({ ...rule }))
+}
+
+/**
+ * 只读、不改变任何东西的动作。名字取自宿主内置 agent 的规则表（explore 那一份）。
+ *
+ * `browser` 和 `skill` 不在里面，是故意的。会话上的规则排在全局配置的规则**后面**，
+ * 所以这里写一条 `skill * allow`，就把用户在全局配置里写的「skill 全禁、只放行这几个」整个盖掉；
+ * 写 `browser * allow`，就把用户全局禁掉的浏览器工具又放开了。上一版加过这两条，实测 Router 的工具
+ * 从 38 个变成了 81 个。这两类动作用户已经在全局表过态，我们不该替他改主意——不写，就按他的全局规则走。
+ */
+const READ_ONLY_ACTIONS = ["read", "glob", "grep", "webfetch", "websearch", "question"] as const
+
+/**
+ * 以前的版本写进过会话、现在不该再留着的规则。补规则时顺手拿掉。
+ * `browser * allow` 也可能是用户自己在权限框里点出来的，这里分不出来；一律拿掉，
+ * 回到用户全局配置说了算的状态——真想让调度会话用浏览器，在全局配置里放行即可。
+ */
+const RETIRED_RULES: readonly PermissionRule[] = [
+  { action: "browser", resource: "*", effect: "allow" },
+  { action: "skill", resource: "*", effect: "allow" },
+]
 
 /**
  * 顺序有意义（后面的盖前面的）：
@@ -58,6 +80,11 @@ export const DISPATCHER_PERMISSIONS: readonly PermissionRule[] = [
  */
 export function hasDispatcherPermissions(rules: unknown): boolean {
   if (!Array.isArray(rules)) return false
+  // 身上还带着该拿掉的旧规则，也算需要更新。
+  const stale = rules.some(
+    (have) => isRule(have) && RETIRED_RULES.some((retired) => sameRule(retired, have)),
+  )
+  if (stale) return false
   return DISPATCHER_PERMISSIONS.every((want) =>
     rules.some(
       (have) =>
@@ -93,7 +120,8 @@ export function withDispatcherPermissions(existing: unknown): PermissionRule[] {
   const extras = (Array.isArray(existing) ? existing : [])
     .filter(isRule)
     .filter((rule) => !DISPATCHER_PERMISSIONS.some((ours) => sameRule(ours, rule)))
-  return [...BEFORE_DENIES, ...extras, ...DENIES]
+    .filter((rule) => !RETIRED_RULES.some((retired) => sameRule(retired, rule)))
+  return cloneRules([...BEFORE_DENIES, ...extras, ...DENIES])
 }
 
 /**
@@ -112,7 +140,7 @@ export async function refreshDispatcherPermissions(ctx: Ctx, sessionID: string, 
     return true
   }
   if ((await getPermissionsVersion(ctx.storage, sessionID)) === PERMISSIONS_VERSION) return false
-  await ctx.session.update({ sessionID: sessionID as never, permissions: [...DISPATCHER_PERMISSIONS] as never })
+  await ctx.session.update({ sessionID: sessionID as never, permissions: cloneRules(DISPATCHER_PERMISSIONS) as never })
   await savePermissionsVersion(ctx.storage, sessionID, PERMISSIONS_VERSION)
   return true
 }

@@ -9,9 +9,12 @@ import { triggerKey, type Trigger } from "../src/core/source.js"
 import type { Ticket } from "../src/core/types.js"
 import { DEFAULT_THRESHOLDS } from "../src/core/watchdog.js"
 import { routerSessionID } from "../src/host/router.js"
+import { scopedContext, workspaceScope } from "../src/host/scope.js"
 import type { Ctx } from "../src/host/sessions.js"
 import { intake } from "../src/host/trigger.js"
 import { watchdogTick } from "../src/host/watchdog.js"
+import { resetFailoverState } from "../src/host/failover.js"
+import { ROUTER_AGENT_ID } from "../src/prompts.js"
 
 const DIRECTORY = "/tmp/superagent-tools-test"
 const ROUTER = routerSessionID(DIRECTORY)
@@ -43,15 +46,46 @@ interface Delivered {
 
 type Tool = (input: unknown, context: { sessionID: string }) => Promise<{ content: string }>
 
+/**
+ * 某个工作区在共用存储里看到的那一部分：读写时自动加上工作区前缀，
+ * 测试里照旧用 `host.kv["ticket/T-1"]` 这样不带前缀的键。
+ */
+function scopedView(raw: Record<string, unknown>, prefix: string): Record<string, unknown> {
+  return new Proxy({} as Record<string, unknown>, {
+    get: (_target, key) => (typeof key === "string" ? raw[prefix + key] : undefined),
+    set: (_target, key, value) => {
+      raw[prefix + String(key)] = value
+      return true
+    },
+    deleteProperty: (_target, key) => {
+      delete raw[prefix + String(key)]
+      return true
+    },
+    has: (_target, key) => prefix + String(key) in raw,
+    ownKeys: () =>
+      Object.keys(raw)
+        .filter((key) => key.startsWith(prefix))
+        .map((key) => key.slice(prefix.length)),
+    getOwnPropertyDescriptor: (_target, key) =>
+      prefix + String(key) in raw
+        ? { enumerable: true, configurable: true, writable: true, value: raw[prefix + String(key)] }
+        : undefined,
+  })
+}
+
 interface Host {
+  /** 宿主的存储原样：整个插件一份，所有工作区共用。 */
+  readonly raw: Record<string, unknown>
+  /** 这个工作区的目录。 */
+  readonly directory: string
+  /** 会话 id → 它所在的目录。 */
+  readonly directoryOf: Map<string, string>
   readonly ctx: Ctx
   readonly kv: Record<string, unknown>
   readonly delivered: Delivered[]
   readonly tools: Record<string, Tool>
   /** 建过的会话，连同建的时候传的参数。 */
   readonly created: Array<Record<string, unknown>>
-  /** 宿主 worktree 接口收到的调用。 */
-  readonly worktrees: { created: Array<Record<string, unknown>>; removed: string[] }
   /** 往这些会话投消息会失败，用来造投递失败。 */
   readonly unreachable: Set<string>
   /** 被 `session.move` 过的会话 id。 */
@@ -80,6 +114,13 @@ interface Host {
   idle(sessionID: string, background?: Array<{ sessionID: string }>): Promise<void>
   /** 模拟宿主推一条 `session.status` 事件，并等监听循环收下。 */
   status(sessionID: string, type: "idle" | "busy" | "retry"): Promise<void>
+  /** 模拟宿主发一条会话执行事件。 */
+  execution(
+    sessionID: string,
+    kind: "started" | "succeeded" | "failed" | "interrupted" | "retry",
+    data?: Record<string, unknown>,
+  ): Promise<void>
+  legacyStatus(sessionID: string, type: "idle" | "busy" | "retry"): Promise<void>
   /** `session.context` 返回的消息列表，按会话。 */
   readonly contexts: Map<string, unknown[]>
   /** 以某个会话的身份调工具，返回工具给模型看的那段文字。 */
@@ -89,6 +130,19 @@ interface Host {
   effectKeys(): string[]
   /** 投给某个会话的消息，按到达顺序。 */
   sentTo(sessionID: string): Delivered[]
+  /** 插件通过 `session.switchModel` 换过的模型，按调用顺序。 */
+  readonly switches: Array<{ sessionID: string; model: { providerID: string; id: string } }>
+  /** 模拟宿主准备重试一次失败的模型调用，返回钩子改过之后的重试决定。 */
+  retry(
+    sessionID: string,
+    model: { providerID: string; id: string },
+    attempt: number,
+    error?: Record<string, unknown>,
+  ): Promise<{ retry: boolean; delay?: number }>
+  /** 以某个会话、某个 agent 的身份调宿主内置工具（shell 之类），返回结果文字。 */
+  builtin(name: string, context: { sessionID: string; agent: string }): Promise<string>
+  /** 真正执行到了的内置工具调用。 */
+  readonly builtinCalls: string[]
 }
 
 /** 宿主给新会话起的 id 不会重复，重启之后也不会——所以计数放在所有假宿主之外。 */
@@ -102,8 +156,6 @@ afterEach(async () => {
 
 interface BootOptions {
   readonly options?: Record<string, unknown>
-  /** 宿主建工作树时抛这个错。 */
-  readonly worktreeError?: string
   /** 给新会话发第一条消息（派单说明）时抛这个错。 */
   readonly assignmentError?: string
   /** 启动前 Router 会话已经存在，并且归在这个项目 id 下。 */
@@ -112,6 +164,14 @@ interface BootOptions {
   readonly move?: "rehome" | "noop" | "throw"
   /** 接着上一个宿主的存储和会话再启动一次，模拟重启。 */
   readonly restartOf?: Host
+  /** 这个工作区的目录；不给就是默认的那个。 */
+  readonly directory?: string
+  /** 和另一个假宿主是同一个服务里的两个工作区：共用存储和会话，目录不同。 */
+  readonly alongside?: Host
+  /** 启动前就在存储里的记录（不带工作区前缀的旧布局）。 */
+  readonly legacy?: Record<string, unknown>
+  /** 宿主像真的那样就地改 agent 的规则数组：每注册一次往后追加这条。 */
+  readonly appendToAgentRules?: Rule
   /** 启动前已存在的 Router 会话身上的权限规则（配合 routerUnderProject）。 */
   readonly routerPermissions?: Rule[]
   /** 宿主的 `session.get` 不返回权限规则。 */
@@ -166,7 +226,12 @@ function eventStream(subscribers: Set<(event: unknown) => void>, signal?: AbortS
 }
 
 async function boot(boot: BootOptions = {}): Promise<Host> {
-  const kv: Record<string, unknown> = boot.restartOf?.kv ?? {}
+  const shared = boot.restartOf ?? boot.alongside
+  const raw: Record<string, unknown> = shared?.raw ?? { ...boot.legacy }
+  const directory = boot.directory ?? boot.restartOf?.directory ?? DIRECTORY
+  const project = directory === DIRECTORY ? "prj_test" : `prj_${workspaceScope(directory)}`
+  const kv = scopedView(raw, `ws/${workspaceScope(directory)}/`)
+  const directoryOf: Map<string, string> = shared?.directoryOf ?? new Map<string, string>()
   const delivered: Delivered[] = []
   const tools: Record<string, Tool> = {}
   const commands: Record<string, (input: { sessionID: string; prompt: { text: string } }) => Promise<void>> = {}
@@ -175,47 +240,51 @@ async function boot(boot: BootOptions = {}): Promise<Host> {
   const interrupts: string[] = []
   const agents = new Map<string, Record<string, unknown>>()
   const agentOf = new Map<string, string>()
-  const permissionsOf: Map<string, Rule[]> = boot.restartOf?.permissionsOf ?? new Map<string, Rule[]>()
+  const permissionsOf: Map<string, Rule[]> = shared?.permissionsOf ?? new Map<string, Rule[]>()
   if (boot.routerUnderProject) permissionsOf.set(ROUTER, boot.routerPermissions ?? [])
   /** 会话 id → 它归在哪个项目下。 */
-  const sessions: Map<string, string> = boot.restartOf?.sessions ?? new Map<string, string>()
+  const sessions: Map<string, string> = shared?.sessions ?? new Map<string, string>()
   if (boot.routerUnderProject) sessions.set(ROUTER, boot.routerUnderProject)
   const moves: string[] = []
   const created: Array<Record<string, unknown>> = []
-  const worktrees = { created: [] as Array<Record<string, unknown>>, removed: [] as string[] }
   const unreachable = new Set<string>()
   const idleHooks: Array<(input: unknown) => Promise<void> | void> = []
+  const retryHooks: Array<(input: unknown) => Promise<void> | void> = []
+  const switches: Host["switches"] = []
+  const builtinCalls: string[] = []
+  // 宿主自带的内置工具：插件可以 get/update 它们（工具闸就是这么包上去的）。
+  const builtins = new Map<string, { execute: (input: unknown, context: unknown) => Promise<{ content: string }> }>(
+    ["shell", "edit", "write", "subagent", "read"].map((name) => [
+      name,
+      {
+        execute: async () => {
+          builtinCalls.push(name)
+          return { content: `${name} ran` }
+        },
+      },
+    ]),
+  )
   const subscribers = new Set<(event: unknown) => void>()
   const contexts = new Map<string, unknown[]>()
 
   const ctx = {
     // port 0：不起 HTTP 服务，这里只测工具。
     options: { port: 0, ...boot.options },
-    location: { directory: DIRECTORY, project: { id: "prj_test" } },
-    worktree: {
-      async create(input: Record<string, unknown>) {
-        if (boot.worktreeError) throw new Error(boot.worktreeError)
-        worktrees.created.push(input)
-        return { directory: `/tmp/worktrees/${String(input.name)}` }
-      },
-      async remove(input: { directory: string }) {
-        worktrees.removed.push(input.directory)
-      },
-    },
+    location: { directory, project: { id: project } },
     storage: {
       async get(key: string) {
-        return kv[key]
+        return raw[key]
       },
       async set(key: string, value: unknown) {
         // 存一份拷贝，免得测试拿到的对象和「落盘」的是同一个引用。
-        kv[key] = JSON.parse(JSON.stringify(value))
+        raw[key] = JSON.parse(JSON.stringify(value))
       },
       async remove(key: string) {
-        delete kv[key]
+        delete raw[key]
       },
       async scan({ prefix }: { prefix: string }) {
         return {
-          entries: Object.entries(kv)
+          entries: Object.entries(raw)
             .filter(([key]) => key.startsWith(prefix))
             .map(([key, value]) => ({ key, value })),
         }
@@ -233,6 +302,10 @@ async function boot(boot: BootOptions = {}): Promise<Host> {
           update: (id: string, edit: (agent: Record<string, unknown>) => void) => {
             const agent = agents.get(id) ?? {}
             edit(agent)
+            // 真实宿主会就地往规则数组后面追加全局配置里的规则。
+            if (boot.appendToAgentRules && Array.isArray(agent.permissions)) {
+              ;(agent.permissions as Rule[]).push({ ...boot.appendToAgentRules })
+            }
             agents.set(id, agent)
           },
         })
@@ -254,6 +327,11 @@ async function boot(boot: BootOptions = {}): Promise<Host> {
           add(tool: { name: string; execute: Tool }) {
             tools[tool.name] = tool.execute
           },
+          get: (id: string) => builtins.get(id),
+          update(id: string, edit: (tool: { execute: unknown }) => void) {
+            const tool = builtins.get(id)
+            if (tool) edit(tool as { execute: unknown })
+          },
         })
       },
     },
@@ -262,19 +340,28 @@ async function boot(boot: BootOptions = {}): Promise<Host> {
         const projectID = sessions.get(sessionID)
         if (projectID === undefined) throw new Error("session not found")
         const permissions = boot.hidePermissions ? undefined : permissionsOf.get(sessionID)
-        return { id: sessionID, title: "", projectID, ...(permissions ? { permissions } : {}) }
+        return {
+          id: sessionID,
+          title: "",
+          projectID,
+          location: { directory: directoryOf.get(sessionID) ?? DIRECTORY },
+          ...(permissions ? { permissions } : {}),
+        }
       },
       async create(input: { id?: string }) {
         const id = input.id ?? `ses_worker_${(nextSession += 1)}`
-        sessions.set(id, "prj_test")
+        sessions.set(id, project)
+        directoryOf.set(id, (input as { location?: { directory?: string } }).location?.directory ?? directory)
         if (typeof (input as { agent?: unknown }).agent === "string") agentOf.set(id, (input as { agent: string }).agent)
         const rules = (input as { permissions?: unknown }).permissions
+        if (boot.appendToAgentRules && Array.isArray(rules)) (rules as Rule[]).push({ ...boot.appendToAgentRules })
         permissionsOf.set(id, Array.isArray(rules) ? (rules as Rule[]) : [])
         created.push({ ...input, id })
         return { id }
       },
       async hook(name: string, callback: (input: unknown) => Promise<void> | void) {
         if (name === "experimental.idle") idleHooks.push(callback)
+        if (name === "retry") retryHooks.push(callback)
         return {
           async dispose() {
             const at = idleHooks.indexOf(callback)
@@ -290,12 +377,17 @@ async function boot(boot: BootOptions = {}): Promise<Host> {
       async move({ sessionID }: { sessionID: string }) {
         moves.push(sessionID)
         if (boot.move === "throw") throw new Error("move refused")
-        if (boot.move !== "noop") sessions.set(sessionID, "prj_test")
+        if (boot.move !== "noop") {
+          sessions.set(sessionID, project)
+          directoryOf.set(sessionID, directory)
+        }
       },
       async switchAgent(input: { sessionID: string; agent: string }) {
         agentOf.set(input.sessionID, input.agent)
       },
-      async switchModel() {},
+      async switchModel(input: { sessionID: string; model: { providerID: string; id: string } }) {
+        switches.push({ sessionID: input.sessionID, model: input.model })
+      },
       async prompt(input: { sessionID: string; text: string; delivery?: string }) {
         if (unreachable.has(input.sessionID)) throw new Error("session unreachable")
         // 没带 delivery 的是建会话后的第一条：派单说明。
@@ -329,12 +421,15 @@ async function boot(boot: BootOptions = {}): Promise<Host> {
       .map(([, value]) => value as Ticket)
 
   return {
-    ctx: ctx as unknown as Ctx,
+    // 和插件 setup 里用的是同一种隔离存储：测试直接调 host 层函数时看到的才是这个工作区的数据。
+    ctx: scopedContext(ctx as unknown as Ctx),
+    raw,
+    directory,
+    directoryOf,
     kv,
     delivered,
     tools,
     created,
-    worktrees,
     unreachable,
     moves,
     sessions,
@@ -346,7 +441,8 @@ async function boot(boot: BootOptions = {}): Promise<Host> {
     agentOf: (sessionID) => agentOf.get(sessionID),
     router: () => (kv["state/router"] as { current: string; retired: string[] } | undefined),
     openSession(id) {
-      sessions.set(id, "prj_test")
+      sessions.set(id, project)
+      directoryOf.set(id, directory)
       return id
     },
     async command(name, sessionID, text = "") {
@@ -358,7 +454,19 @@ async function boot(boot: BootOptions = {}): Promise<Host> {
     async idle(sessionID, background = []) {
       for (const hook of [...idleHooks]) await hook({ sessionID, background })
     },
+    async execution(sessionID, kind, data = {}) {
+      const type = kind === "retry" ? "session.retry.scheduled" : `session.execution.${kind}`
+      for (const push of [...subscribers]) push({ type, data: { sessionID, ...data } })
+      await settleMicrotasks()
+    },
+    // 老写法的简称：busy = 开始执行，retry = 在重试，idle = 被人中断（不是正常收尾）。
     async status(sessionID, type) {
+      if (type === "busy") return this.execution(sessionID, "started")
+      if (type === "retry") return this.execution(sessionID, "retry")
+      return this.execution(sessionID, "interrupted", { reason: "user" })
+    },
+    /** 这个宿主版本实际不发的那种事件，用来确认我们不依赖它。 */
+    async legacyStatus(sessionID, type) {
       for (const push of [...subscribers]) push({ type: "session.status", data: { sessionID, status: { type } } })
       await settleMicrotasks()
     },
@@ -376,6 +484,22 @@ async function boot(boot: BootOptions = {}): Promise<Host> {
     tickets,
     effectKeys: () => Object.keys(kv).filter((key) => key.startsWith("effect/")),
     sentTo: (sessionID) => delivered.filter((entry) => entry.sessionID === sessionID),
+    switches,
+    async retry(sessionID, model, attempt, error = { type: "provider.transport", message: "unreachable" }) {
+      const input = { sessionID, agent: "build", model, error, attempt, decision: { retry: true, delay: 2_000 } as { retry: boolean; delay?: number } }
+      for (const hook of [...retryHooks]) await hook(input)
+      return input.decision
+    },
+    async builtin(name, context) {
+      const tool = builtins.get(name)
+      if (!tool) throw new Error(`没有内置工具 ${name}`)
+      // 宿主把工具抛的错转成 Tool.Error，消息给模型看：这里直接返回消息。
+      return tool.execute({}, context).then(
+        (result) => result.content,
+        (error: unknown) => (error instanceof Error ? error.message : String(error)),
+      )
+    },
+    builtinCalls,
   }
 }
 
@@ -880,59 +1004,30 @@ describe("答复之后原样再问一遍", () => {
 })
 
 describe("工作目录", () => {
-  it("默认共用工作区：不建工作树，并明确告诉 worker 不要切分支、不要动别人的改动", async () => {
+  it("worker 和别人共用工作区：会话不指定目录，并明确告诉 worker 不要切分支、不要动别人的改动", async () => {
     const host = await boot()
     const ticket = await delegate(host)
     const assignment = host.sentTo(ticket.workerSessionID)[0]!.text
 
-    expect(host.worktrees.created).toEqual([])
-    expect(ticket.directory).toBeUndefined()
+    const session = host.created.find((entry) => entry.id === ticket.workerSessionID)!
+    expect(session.location).toBeUndefined()
     expect(assignment).toContain("共用同一个工作目录")
     expect(assignment).toContain("不要切换分支")
-    expect(assignment).not.toContain("独立的分支或 worktree")
   })
 
-  it('isolation: "worktree"：每张工单一个工作树，会话建在里面，工单记下目录', async () => {
-    const host = await boot({ options: { isolation: "worktree" } })
-    const first = await delegate(host, "第一件事")
-    const second = await delegate(host, "第二件事")
-
-    expect(host.worktrees.created).toHaveLength(2)
-    expect(host.worktrees.created[0]).toMatchObject({ projectID: "prj_test", name: `superagent-${first.id}` })
-    expect(first.directory).toBe(`/tmp/worktrees/superagent-${first.id}`)
-    expect(second.directory).not.toBe(first.directory)
-
-    const session = host.created.find((entry) => entry.id === first.workerSessionID)!
-    expect(session.location).toEqual({ directory: first.directory })
-    const assignment = host.sentTo(first.workerSessionID)[0]!.text
-    expect(assignment).toContain(first.directory!)
-    expect(assignment).not.toContain("共用同一个工作目录")
-  })
-
-  it("工作树建不出来：派单失败并说明原因，不悄悄退回共用目录", async () => {
-    const host = await boot({ options: { isolation: "worktree" }, worktreeError: "not a git repository" })
+  it("会话派不出去：派单失败，不留工单", async () => {
+    const host = await boot({ assignmentError: "model unavailable" })
     const reply = await host.call("delegate", ROUTER, { request: "改重试逻辑" })
 
     expect(reply).toContain("派单失败")
-    expect(reply).toContain("not a git repository")
-    expect(host.tickets()).toEqual([])
-    expect(host.created.filter((session) => session.id !== ROUTER)).toEqual([])
-  })
-
-  it("工作树建好了但会话派不出去：把刚建的工作树收掉", async () => {
-    const host = await boot({ options: { isolation: "worktree" }, assignmentError: "model unavailable" })
-    const reply = await host.call("delegate", ROUTER, { request: "改重试逻辑" })
-
-    expect(reply).toContain("派单失败")
-    expect(host.worktrees.created).toHaveLength(1)
-    expect(host.worktrees.removed).toEqual([`/tmp/worktrees/${String(host.worktrees.created[0]!.name)}`])
+    expect(reply).toContain("model unavailable")
     expect(host.tickets()).toEqual([])
   })
 
   it("派单失败不占并发名额", async () => {
-    const host = await boot({ options: { isolation: "worktree", maxWorkers: 1 }, worktreeError: "boom" })
+    const host = await boot({ options: { maxWorkers: 1 }, assignmentError: "boom" })
     await host.call("delegate", ROUTER, { request: "第一次" })
-    // 名额没被失败的那次吃掉：第二次仍然是因为工作树失败，而不是并发满了。
+    // 名额没被失败的那次吃掉：第二次仍然是因为派不出去，而不是并发满了。
     expect(await host.call("delegate", ROUTER, { request: "第二次" })).not.toContain("已达并发上限")
   })
 })
@@ -1273,7 +1368,76 @@ async function withFakeTimers(run: () => Promise<void>): Promise<void> {
 }
 
 describe("状态监听：worker 被中断或模型失败后停住（空闲钩子不来）", () => {
-  it("变 idle、钩子没来：工单拉到 attention，叫醒 Router，不叫醒 worker", () =>
+  it("模型调用失败：上报里带着失败原因", () =>
+    withFakeTimers(async () => {
+      const host = await boot()
+      const ticket = await delegate(host)
+      await host.execution(ticket.workerSessionID, "started")
+      await host.execution(ticket.workerSessionID, "failed", { error: { message: "provider returned 503" } })
+
+      await vi.advanceTimersByTimeAsync(HALT_WAIT_MS)
+
+      expect(host.ticket(ticket.id).state).toBe("attention")
+      const told = haltedTo(host, ROUTER)
+      expect(told).toHaveLength(1)
+      expect(told[0]!.text).toContain("模型调用失败")
+      expect(told[0]!.text).toContain("provider returned 503")
+      expect(host.sentTo(ticket.workerSessionID)).toHaveLength(1)
+    }))
+
+  it("正常结束（succeeded）不算停住：没汇报的话归空闲钩子去催", () =>
+    withFakeTimers(async () => {
+      const host = await boot()
+      const ticket = await delegate(host)
+      await host.execution(ticket.workerSessionID, "started")
+      await host.execution(ticket.workerSessionID, "succeeded")
+
+      await vi.advanceTimersByTimeAsync(HALT_WAIT_MS)
+
+      expect(host.ticket(ticket.id).state).toBe("open")
+      expect(haltedTo(host, ROUTER)).toEqual([])
+    }))
+
+  it.each(["superseded", "shutdown"] as const)("被中断的原因是 %s：不上报", (reason) =>
+    withFakeTimers(async () => {
+      const host = await boot()
+      const ticket = await delegate(host)
+      await host.execution(ticket.workerSessionID, "started")
+      // superseded：新输入顶掉了当前执行，下一次马上开始；shutdown：服务在关，重启后的恢复会处理。
+      await host.execution(ticket.workerSessionID, "interrupted", { reason })
+
+      await vi.advanceTimersByTimeAsync(HALT_WAIT_MS)
+
+      expect(host.ticket(ticket.id).state).toBe("open")
+      expect(haltedTo(host, ROUTER)).toEqual([])
+    }))
+
+  it("只收到 session.status（这个宿主版本并不发它）：什么都不做，health 如实显示一条事件都没认出来", () =>
+    withFakeTimers(async () => {
+      const host = await boot()
+      const ticket = await delegate(host)
+      await host.legacyStatus(ticket.workerSessionID, "busy")
+      await host.legacyStatus(ticket.workerSessionID, "idle")
+      await vi.advanceTimersByTimeAsync(HALT_WAIT_MS)
+
+      expect(host.ticket(ticket.id).state).toBe("open")
+      const health = JSON.parse(await host.call("health", ROUTER))
+      expect(health.watchdog.status_listener).toBe(true)
+      expect(health.watchdog.status_events_seen).toBe(0)
+      expect(await host.call("worker_trace", ROUTER, { ticket_id: ticket.id })).toContain("至今没收到过任何会话执行事件")
+    }))
+
+  it("收到过执行事件：health 里的计数跟着涨，worker_trace 给得出状态", () =>
+    withFakeTimers(async () => {
+      const host = await boot()
+      const ticket = await delegate(host)
+      await host.execution(ticket.workerSessionID, "started")
+      const health = JSON.parse(await host.call("health", ROUTER))
+      expect(health.watchdog.status_events_seen).toBe(1)
+      expect(await host.call("worker_trace", ROUTER, { ticket_id: ticket.id })).toContain("busy")
+    }))
+
+  it("被人中断、钩子没来：工单拉到 attention，叫醒 Router，不叫醒 worker", () =>
     withFakeTimers(async () => {
       const host = await boot()
       const ticket = await delegate(host)
@@ -1301,16 +1465,16 @@ describe("状态监听：worker 被中断或模型失败后停住（空闲钩子
       expect(host.ticket(ticket.id).state).toBe("open")
     }))
 
-  it.each(["钩子先到", "状态先到"] as const)("空闲钩子处理过的那次空闲不重复处理（%s）", (order) =>
+  it.each(["钩子先到", "事件先到"] as const)("正常收尾没汇报：只有空闲钩子催一次，状态监听不重复上报（%s）", (order) =>
     withFakeTimers(async () => {
       const host = await boot()
       const ticket = await delegate(host)
-      await host.status(ticket.workerSessionID, "busy")
+      await host.execution(ticket.workerSessionID, "started")
       if (order === "钩子先到") {
         await host.idle(ticket.workerSessionID)
-        await host.status(ticket.workerSessionID, "idle")
+        await host.execution(ticket.workerSessionID, "succeeded")
       } else {
-        await host.status(ticket.workerSessionID, "idle")
+        await host.execution(ticket.workerSessionID, "succeeded")
         await host.idle(ticket.workerSessionID)
       }
 
@@ -1327,7 +1491,7 @@ describe("状态监听：worker 被中断或模型失败后停住（空闲钩子
       const host = await boot()
       const ticket = await delegate(host)
       await host.idle(ticket.workerSessionID)
-      await host.status(ticket.workerSessionID, "idle")
+      await host.execution(ticket.workerSessionID, "succeeded")
       await vi.advanceTimersByTimeAsync(HALT_WAIT_MS)
       expect(haltedTo(host, ROUTER)).toEqual([])
 
@@ -1718,6 +1882,7 @@ describe("调度会话读文件不用问人", () => {
     { action: "edit", resource: "*", effect: "deny" },
     { action: "execute", resource: "*", effect: "deny" },
     { action: "subagent", resource: "*", effect: "deny" },
+    { action: "glob", resource: "notes/*", effect: "allow" },
     { action: "browser", resource: "*", effect: "allow" },
   ]
 
@@ -1738,7 +1903,9 @@ describe("调度会话读文件不用问人", () => {
 
     expect(effectOf(LEGACY, "glob", "pastes/*")).toBeUndefined()
     expect(effectOf(rules, "glob", "pastes/*")).toBe("allow")
-    expect(effectOf(rules, "browser", "*")).toBe("allow")
+    expect(rules).toContainEqual({ action: "glob", resource: "notes/*", effect: "allow" })
+    // 通配放行浏览器的那条拿掉：用户全局配置里禁了浏览器，会话上留着它就把全局的禁令盖了。
+    expect(effectOf(rules, "browser", "*")).toBeUndefined()
     expect(effectOf(rules, "shell", "ls")).toBe("deny")
     expect(host.created).toEqual([])
   })
@@ -1852,597 +2019,431 @@ describe("Watchdog 的补话", () => {
 
 /* 投机执行 */
 
-describe("投机执行", () => {
-  const RULES = ["群里有人反馈 bug 时，静默复现并尝试修复"]
-  const AUTO = { speculation: "auto", speculationRules: RULES }
-  const REASON = "命中规则 1：群里有人反馈登录页 bug"
-  const BUG: Trigger = {
-    id: "im-msg-1",
-    source: "im",
-    threadKey: "group-dev",
-    title: "登录页点提交报 500",
-    body: "登录页点提交之后报 500，昨天还好好的",
-    from: "ou_1",
-    at: 1_700_000_000_000,
-  }
-  /** `build` agent 规则表开头那条「全部放行」：会话上的规则叠在它后面。 */
-  const BUILD_BASE: Rule[] = [{ action: "*", resource: "*", effect: "allow" }]
-
-  /** 投一条事件进来（Router 收到它），返回事件编号。 */
-  async function event(host: Host, id = BUG.id): Promise<string> {
-    const trigger = { ...BUG, id }
-    expect((await intake(host.ctx, trigger, ROUTER)).status).toBe("accepted")
-    await drained(host)
-    return triggerKey(trigger)
+describe("已移除的功能：旧配置和旧数据", () => {
+  // 投机执行和按工单隔离工作树已经移除。旧配置里还写着这些选项、存储里还留着那时的工单，都不能让插件出错。
+  const OLD_OPTIONS = {
+    isolation: "worktree",
+    speculation: "auto",
+    speculationRules: ["群里有人反馈 bug 时，静默复现并尝试修复"],
+    maxSpeculative: 2,
+    speculativeMinutes: 5,
   }
 
-  /** 投一条事件并按投机派单，返回落盘的工单。 */
-  async function speculate(host: Host, id = BUG.id): Promise<Ticket> {
-    const key = await event(host, id)
-    const before = new Set(host.tickets().map((ticket) => ticket.id))
-    const reply = await host.call("delegate", ROUTER, { trigger_id: key, speculative: true, reason: REASON })
-    expect(reply).toContain("已在后台提前试做")
-    const created = host.tickets().find((ticket) => !before.has(ticket.id))
-    if (!created) throw new Error("投机派单后没有新工单")
-    return created
-  }
+  it("旧配置项：启动时提醒一句，之后照常派单，不建工作树，提示词里没有投机", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+    try {
+      const host = await boot({ options: OLD_OPTIONS })
+      const warnings = warn.mock.calls.map((call) => String(call[0]))
+      expect(warnings.filter((line) => line.includes("已经移除"))).toHaveLength(1)
+      expect(warnings.find((line) => line.includes("已经移除"))).toContain("speculationRules")
 
-  /** Router 收到的、和这张工单有关的消息。 */
-  const aboutTicket = (host: Host, ticket: Ticket, session = ROUTER): Delivered[] =>
-    host.sentTo(session).filter((entry) => entry.text.includes(ticket.id))
+      expect(String(host.agents.get("super-router")?.system ?? "")).not.toContain("投机")
 
-  const routerSystem = (host: Host): string => String(host.agents.get("super-router")?.system ?? "")
-
-  describe("开关", () => {
-    it("默认 off：speculative: true 被拒，不建会话、不建工单；提示词里没有投机那一节", async () => {
-      const host = await boot()
-      const key = await event(host)
-      const reply = await host.call("delegate", ROUTER, { trigger_id: key, speculative: true, reason: REASON })
-
-      expect(reply).toContain("投机执行没有开")
-      expect(host.tickets()).toEqual([])
-      expect(host.worktrees.created).toEqual([])
-      expect(routerSystem(host)).toContain("你是 Router")
-      expect(routerSystem(host)).not.toContain("投机执行")
-      // 事件正文里也不提。
-      expect(host.sentTo(ROUTER)[0]!.text).not.toContain("speculative")
-    })
-
-    it.each([
-      ["规则为空", { speculation: "auto", speculationRules: [] }],
-      ["规则不是数组", { speculation: "auto", speculationRules: "群里有人反馈 bug 时修" }],
-      ["observe 但规则为空", { speculation: "observe" }],
-      ["模式拼错", { speculation: "Auto", speculationRules: RULES }],
-    ])("%s：等同 off", async (_name, options) => {
-      const host = await boot({ options })
-      const key = await event(host)
-      expect(await host.call("delegate", ROUTER, { trigger_id: key, speculative: true, reason: REASON })).toContain(
-        "投机执行没有开",
-      )
-      expect(routerSystem(host)).not.toContain("投机执行")
-      expect(JSON.parse(await host.call("health", ROUTER)).speculation.effective).toBe("off")
-    })
-
-    it("auto：Router 提示词后面追加投机一节，规则原文逐条列出", async () => {
-      const host = await boot({ options: { speculation: "auto", speculationRules: [...RULES, "  CI 挂了时看看是不是不稳定的测试  "] } })
-      const system = routerSystem(host)
-      expect(system.startsWith("你是 Router")).toBe(true)
-      expect(system).toContain("投机执行（提前做）")
-      expect(system).toContain(`1. ${RULES[0]}`)
-      expect(system).toContain("2. CI 挂了时看看是不是不稳定的测试")
-      expect(system).toContain("拿不准算不算命中，就不做")
-      expect(system).toContain("提前做好了（没人要求）")
-    })
-
-    it("开着时，投给 Router 的事件正文结尾多一句怎么投机派单", async () => {
-      const host = await boot({ options: AUTO })
-      await intake(host.ctx, BUG, ROUTER, {}, { speculation: true })
-      await drained(host)
-      expect(host.sentTo(ROUTER)[0]!.text).toContain("speculative: true")
-    })
-  })
-
-  describe("观察模式", () => {
-    it("不建会话、不建工作树、不建工单；回执上记一笔「本会提前做」；回复说明没有执行", async () => {
-      const host = await boot({ options: { speculation: "observe", speculationRules: RULES } })
-      const key = await event(host)
-      const sessionsBefore = host.created.length
-
-      const reply = await host.call("delegate", ROUTER, { trigger_id: key, speculative: true, reason: REASON })
-
-      expect(reply).toContain("观察模式：已记录，没有执行")
-      expect(host.tickets()).toEqual([])
-      expect(host.created).toHaveLength(sessionsBefore)
-      expect(host.worktrees.created).toEqual([])
-      const receipt = host.kv[`receipt/${key}`] as { accepted: boolean; wouldSpeculate?: { reason: string; at: number } }
-      expect(receipt.accepted).toBe(true)
-      expect(receipt.wouldSpeculate).toEqual({ reason: REASON, at: expect.any(Number) })
-      // 提示词照样有投机一节：Router 要按规则做判断，观察的就是它的判断。
-      expect(routerSystem(host)).toContain("投机执行（提前做）")
-    })
-
-    it("普通派单不受观察模式影响", async () => {
-      const host = await boot({ options: { speculation: "observe", speculationRules: RULES } })
-      const key = await event(host)
-      expect(await host.call("delegate", ROUTER, { trigger_id: key })).toContain("已派单")
-      expect(host.tickets()[0]!.speculative).toBeUndefined()
-    })
-  })
-
-  describe("auto 派单", () => {
-    it("不管 isolation 怎么配都建独立工作树；会话带 push / gh 的 deny；派单说明有投机那一节", async () => {
-      const host = await boot({ options: { ...AUTO, isolation: "shared" } })
-      const ticket = await speculate(host)
-
-      expect(ticket.speculative).toBe(true)
-      expect(ticket.speculationReason).toBe(REASON)
-      expect(ticket.directory).toBe(`/tmp/worktrees/superagent-${ticket.id}`)
-      expect(host.worktrees.created).toHaveLength(1)
+      // Router 按旧习惯多传了 speculative / reason：当普通派单处理。
+      const reply = await host.call("delegate", ROUTER, { request: "修登录页", speculative: true, reason: "规则 1" })
+      expect(reply).toContain("已派单")
+      const ticket = host.tickets()[0]!
+      expect(ticket).not.toHaveProperty("speculative")
+      expect(ticket).not.toHaveProperty("directory")
       const session = host.created.find((entry) => entry.id === ticket.workerSessionID)!
-      expect(session.location).toEqual({ directory: ticket.directory })
+      expect(session.location).toBeUndefined()
+      expect(host.sentTo(ticket.workerSessionID)[0]!.text).not.toContain("投机")
 
-      const rules = host.permissionsOf.get(ticket.workerSessionID)!
-      expect(effectOf(rules, "shell", "git push")).toBe("deny")
-      expect(effectOf(rules, "shell", "git push origin fix-login")).toBe("deny")
-      expect(effectOf(rules, "shell", "gh pr create --fill")).toBe("deny")
-      // 没人在等着回答：向用户提问的工具也禁掉，免得它问完就停在那里。
-      expect(effectOf(rules, "question", "*")).toBe("deny")
-      expect(effectOf(rules, "shell", "git status")).toBe("allow")
-      expect(effectOf(rules, "shell", "pnpm test")).toBe("allow")
-      expect(effectOf(rules, "edit", "src/login.ts")).toBe("allow")
-      // 无人值守：叠在 build 的「全部放行」上，常用动作没有一个会弹框问人。
-      const effective = [...BUILD_BASE, ...rules]
-      for (const [action, resource] of [
-        ["read", "src/login.ts"],
-        ["glob", "src/**/*.ts"],
-        ["grep", "login"],
-        ["edit", "src/login.ts"],
-        ["shell", "pnpm test"],
-        ["execute", "*"],
-        ["external_directory", "/tmp/worktrees/x"],
-      ] as const) {
-        expect(effectOf(effective, action, resource)).toBe("allow")
+      expect(JSON.parse(await host.call("health", ROUTER))).not.toHaveProperty("speculation")
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it("没写旧配置项：不提醒", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+    try {
+      await boot()
+      expect(warn.mock.calls.some((call) => String(call[0]).includes("已经移除"))).toBe(false)
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it("旧数据里的 dropped 工单：能读、算终态，不收汇报、不收补话，也不挡同一条事件重新派单", async () => {
+    const first = await boot()
+    const event: Trigger = {
+      id: "im-msg-1",
+      source: "im",
+      threadKey: "group-dev",
+      title: "登录页点提交报 500",
+      body: "登录页点提交之后报 500",
+      at: 1_700_000_000_000,
+    }
+    expect((await intake(first.ctx, event, ROUTER)).status).toBe("accepted")
+    await drained(first)
+    const key = triggerKey(event)
+    const worker = first.openSession("ses_old_worker")
+    first.kv["ticket/T-old"] = {
+      id: "T-old",
+      title: "登录 500",
+      request: event.body,
+      origin: { source: event.source, threadKey: event.threadKey, triggerKey: key },
+      parentSessionID: ROUTER,
+      workerSessionID: worker,
+      state: "dropped",
+      createdAt: 1,
+      updatedAt: 2,
+      report: { status: "dropped", message: "不值得", at: 2 },
+      speculative: true,
+      speculationReason: "命中规则 1",
+      directory: "/tmp/worktrees/superagent-T-old",
+      dropReason: "没汇报就停了",
+    }
+
+    const host = await boot({ restartOf: first })
+    await drained(host)
+    expect(host.sentTo(worker)).toEqual([])
+
+    expect(await host.call("tickets", ROUTER)).toContain("T-old  登录 500  [dropped]")
+    expect(JSON.parse(await host.call("health", ROUTER)).running).toBe(0)
+
+    expect(await host.call("report", worker, { status: "done", message: "做完了" })).toContain("已经结束")
+    expect(await host.call("tell", ROUTER, { ticket_id: "T-old", message: "接着做" })).toContain("重新派单")
+    expect(host.ticket("T-old").state).toBe("dropped")
+
+    expect(await host.call("delegate", ROUTER, { trigger_id: key })).toContain("已派单")
+  })
+
+  it("旧数据里还在跑的投机工单：重启后按普通工单续跑", async () => {
+    const first = await boot()
+    const worker = first.openSession("ses_old_spec")
+    first.kv["ticket/T-spec"] = {
+      id: "T-spec",
+      title: "提前修",
+      request: "修登录页",
+      parentSessionID: ROUTER,
+      workerSessionID: worker,
+      state: "open",
+      createdAt: 1,
+      updatedAt: 1,
+      speculative: true,
+      speculationReason: "命中规则 1",
+      directory: "/tmp/worktrees/superagent-T-spec",
+    }
+
+    const host = await boot({ restartOf: first })
+    await drained(host)
+    expect(host.sentTo(worker).some((entry) => entry.text.includes("进程重启过"))).toBe(true)
+
+    await host.call("report", worker, { status: "question", message: "要不要改接口？" })
+    expect(host.ticket("T-spec").state).toBe("attention")
+    await drained(host)
+    expect(host.sentTo(ROUTER).some((entry) => entry.text.includes("T-spec｜提前修] 需要你决定"))).toBe(true)
+  })
+})
+
+describe("多个工作区共用宿主的存储", () => {
+  // 宿主给插件的存储是整个插件一份，而 setup 是每个打开的目录各跑一遍。
+  const NOTES = "/tmp/superagent-notes"
+  const NOTES_ROUTER = routerSessionID(NOTES)
+
+  it("各自的工单互相看不见", async () => {
+    const repo = await boot()
+    const notes = await boot({ alongside: repo, directory: NOTES })
+
+    const mine = await delegate(repo, "repo 里的任务")
+    expect(await notes.call("delegate", NOTES_ROUTER, { request: "笔记库里的任务", title: "整理笔记" })).toContain("已派单")
+
+    expect(repo.tickets().map((ticket) => ticket.title)).toEqual(["幂等重试"])
+    expect(notes.tickets().map((ticket) => ticket.title)).toEqual(["整理笔记"])
+    expect(await notes.call("tickets", NOTES_ROUTER)).not.toContain(mine.id)
+    expect(await repo.call("ticket_detail", ROUTER, { ticket_id: notes.tickets()[0]!.id })).toContain("没有")
+  })
+
+  it("各有各的 Router；后加载的工作区不会把别人的 Router 挪走", async () => {
+    const repo = await boot()
+    const notes = await boot({ alongside: repo, directory: NOTES })
+
+    expect(repo.router()).toEqual({ current: ROUTER, retired: [] })
+    expect(notes.router()).toEqual({ current: NOTES_ROUTER, retired: [] })
+    expect(NOTES_ROUTER).not.toBe(ROUTER)
+    // repo 的 Router 还在 repo 里，没有被 notes 的启动碰过。
+    expect(notes.moves).toEqual([])
+    expect(repo.directoryOf.get(ROUTER)).toBe(repo.directory)
+    expect(notes.directoryOf.get(NOTES_ROUTER)).toBe(NOTES)
+  })
+
+  it("汇报只叫醒本工作区的 Router", async () => {
+    const repo = await boot()
+    const notes = await boot({ alongside: repo, directory: NOTES })
+    const ticket = await delegate(repo)
+
+    await repo.call("report", ticket.workerSessionID, { status: "done", message: "改完了" })
+    await drained(repo)
+
+    expect(repo.sentTo(ROUTER)).toHaveLength(1)
+    expect(repo.sentTo(NOTES_ROUTER)).toEqual([])
+    // 另一个工作区的队列也没有替它投一遍。
+    expect(notes.delivered).toEqual([])
+  })
+
+  it("一个工作区暂停、换 Router、占满并发，都不影响另一个", async () => {
+    const repo = await boot({ options: { maxWorkers: 1 } })
+    const notes = await boot({ alongside: repo, directory: NOTES, options: { maxWorkers: 1 } })
+
+    await delegate(repo)
+    expect(await repo.call("delegate", ROUTER, { request: "第二件" })).toContain("已达并发上限")
+    expect(await notes.call("delegate", NOTES_ROUTER, { request: "笔记库的事" })).toContain("已派单")
+
+    await repo.call("pause", ROUTER, { paused: true })
+    expect(repo.kv["state/paused"]).toBe(true)
+    expect(notes.kv["state/paused"]).toBeUndefined()
+
+    await repo.call("router", ROUTER, { action: "new" })
+    expect(repo.router()!.current).not.toBe(ROUTER)
+    expect(notes.router()).toEqual({ current: NOTES_ROUTER, retired: [] })
+  })
+
+  it("worker 没汇报就停：只有它所在的工作区去催，不会被两边各催一次", async () => {
+    const repo = await boot()
+    const notes = await boot({ alongside: repo, directory: NOTES })
+    const ticket = await delegate(repo)
+
+    // 宿主的空闲钩子对每个工作区注册的回调都会触发。
+    await repo.idle(ticket.workerSessionID)
+    await notes.idle(ticket.workerSessionID)
+    await drained(repo)
+
+    const nudges = [...repo.delivered, ...notes.delivered].filter((entry) =>
+      entry.text.includes("你的回合结束了，但这个任务还没有汇报"),
+    )
+    expect(nudges).toHaveLength(1)
+    expect(repo.ticket(ticket.id).silentStops).toBe(1)
+  })
+
+  it("存储里的键都带工作区前缀", async () => {
+    const repo = await boot()
+    await delegate(repo)
+    const keys = Object.keys(repo.raw)
+    expect(keys.length).toBeGreaterThan(0)
+    expect(keys.every((key) => key.startsWith("ws/"))).toBe(true)
+  })
+})
+
+describe("认领隔离之前的旧记录", () => {
+  const NOTES = "/tmp/superagent-notes"
+  const OTHER_ROUTER = routerSessionID("/tmp/somewhere-else")
+
+  /** 一张旧布局下的工单：键不带前缀。 */
+  const legacyTicket = (id: string, workerSessionID: string, state = "open") => ({
+    id,
+    title: `旧工单${id}`,
+    request: "r",
+    parentSessionID: "ses_some_router",
+    workerSessionID,
+    state,
+    createdAt: 1,
+    updatedAt: 1,
+  })
+
+  /** 旧存储：两个工作区的工单混在一起，还有一个指向别处 Router 的指针。 */
+  const LEGACY = {
+    "ticket/T-here": legacyTicket("T-here", "ses_w_here"),
+    "ticket/T-notes": legacyTicket("T-notes", "ses_w_notes"),
+    "ticket/T-gone": legacyTicket("T-gone", "ses_w_deleted"),
+    "effect/tell-T-here-1": {
+      id: "tell-T-here-1",
+      kind: "wake",
+      sessionID: "ses_w_here",
+      text: "旧的补话",
+      ticketID: "T-here",
+      createdAt: 1,
+      attempts: 0,
+      nextAt: 1,
+    },
+    "effect/tell-T-notes-1": {
+      id: "tell-T-notes-1",
+      kind: "wake",
+      sessionID: "ses_w_notes",
+      text: "别人的补话",
+      ticketID: "T-notes",
+      createdAt: 1,
+      attempts: 0,
+      nextAt: 1,
+    },
+    "state/router": { current: OTHER_ROUTER, retired: [] },
+  }
+
+  /** 启动前这些会话已经存在，各在各的目录里。 */
+  const seed = (host: { directoryOf: Map<string, string>; sessions: Map<string, string> }): void => {
+    for (const [id, dir] of [
+      ["ses_w_here", "/tmp/superagent-tools-test"],
+      ["ses_w_notes", NOTES],
+      [OTHER_ROUTER, "/tmp/somewhere-else"],
+    ] as const) {
+      host.sessions.set(id, "prj_x")
+      host.directoryOf.set(id, dir)
+    }
+  }
+
+  /** 先起一个只为了拿到可共用的会话表，再带着旧数据启动真正要测的那个。 */
+  async function bootWithLegacy(directory?: string): Promise<Host> {
+    const carrier = await boot({ directory: "/tmp/superagent-carrier" })
+    seed(carrier)
+    Object.assign(carrier.raw, structuredClone(LEGACY))
+    return boot({ alongside: carrier, ...(directory ? { directory } : {}) })
+  }
+
+  it("worker 在本工作区的工单和它的排队消息被认领过来；别人的、认不出主人的留在原处", async () => {
+    const host = await bootWithLegacy()
+
+    expect(host.tickets().map((ticket) => ticket.id)).toEqual(["T-here"])
+    expect(host.raw["ticket/T-here"]).toBeUndefined()
+    expect(host.raw["ticket/T-notes"]).toBeDefined()
+    expect(host.raw["ticket/T-gone"]).toBeDefined()
+    expect(host.raw["effect/tell-T-notes-1"]).toBeDefined()
+    // 认领过来的那条补话照常被队列投出去了。
+    await drained(host)
+    expect(host.sentTo("ses_w_here").map((entry) => entry.text)).toContain("旧的补话")
+    expect(host.sentTo("ses_w_notes")).toEqual([])
+  })
+
+  it("另一个工作区认领它自己的那一张", async () => {
+    const notes = await bootWithLegacy(NOTES)
+    expect(notes.tickets().map((ticket) => ticket.id)).toEqual(["T-notes"])
+    expect(notes.raw["ticket/T-here"]).toBeDefined()
+  })
+
+  it("旧的 Router 指针不认领：用自己派生的 Router，别处的那个会话没被碰", async () => {
+    const host = await bootWithLegacy()
+    expect(host.router()).toEqual({ current: ROUTER, retired: [] })
+    expect(host.moves).toEqual([])
+    // 旧指针直接删掉：留着的话，任何地方加载到旧版本插件都会顺着它把那个会话搬走。
+    expect(host.raw["state/router"]).toBeUndefined()
+    expect(host.directoryOf.get(OTHER_ROUTER)).toBe("/tmp/somewhere-else")
+    expect(host.updates.filter((entry) => entry.sessionID === OTHER_ROUTER)).toEqual([])
+  })
+
+  it("只认领一次：之后再出现的旧记录不会被搬", async () => {
+    const first = await bootWithLegacy()
+    first.raw["ticket/T-late"] = legacyTicket("T-late", "ses_w_here")
+    const second = await boot({ restartOf: first })
+    expect(second.tickets().map((ticket) => ticket.id)).toEqual(["T-here"])
+    expect(second.raw["ticket/T-late"]).toBeDefined()
+  })
+
+  it("以前暂停过就接着暂停", async () => {
+    const carrier = await boot({ directory: "/tmp/superagent-carrier" })
+    carrier.raw["state/paused"] = true
+    const host = await boot({ alongside: carrier })
+    expect(host.kv["state/paused"]).toBe(true)
+  })
+})
+
+describe("交给宿主的规则表不被宿主改坏", () => {
+  // 真实宿主会就地往传进去的规则数组后面追加全局配置里的规则；插件模块在各工作区之间是同一份。
+  const GLOBAL: Rule = { action: "subagent", resource: "general", effect: "allow" }
+  const count = (rules: readonly Rule[]): number =>
+    rules.filter((rule) => rule.action === GLOBAL.action && rule.resource === GLOBAL.resource).length
+
+  it("加载多个工作区，agent 的规则表不会越积越长", async () => {
+    const first = await boot({ appendToAgentRules: GLOBAL })
+    const second = await boot({ alongside: first, directory: "/tmp/superagent-notes", appendToAgentRules: GLOBAL })
+    const third = await boot({ alongside: first, directory: "/tmp/superagent-third", appendToAgentRules: GLOBAL })
+
+    for (const host of [first, second, third]) {
+      for (const id of ["super-router", "super-watchdog"]) {
+        expect(count(host.agents.get(id)!.permissions as Rule[])).toBe(1)
       }
-      expect(host.agentOf(ticket.workerSessionID)).toBe("build")
-
-      const assignment = host.sentTo(ticket.workerSessionID)[0]!.text
-      expect(assignment).toContain("这是一个投机任务：没有人要求你做这件事")
-      expect(assignment).toContain(REASON)
-      expect(assignment).toContain("不 git push，不开 PR")
-      expect(assignment).toContain("报 dropped")
-      expect(assignment).toContain(BUG.body)
-    })
-
-    it("普通派单的说明里没有投机那一节，权限也没有多出 deny", async () => {
-      const host = await boot({ options: AUTO })
-      const ticket = await delegate(host)
-      expect(host.sentTo(ticket.workerSessionID)[0]!.text).not.toContain("投机任务")
-      expect(effectOf(host.permissionsOf.get(ticket.workerSessionID)!, "shell", "git push")).toBe("allow")
-      expect(ticket.directory).toBeUndefined()
-    })
-
-    it("不带 trigger_id 被拒：当面说的请求永远不是投机；不写 reason 也被拒", async () => {
-      const host = await boot({ options: AUTO })
-      expect(await host.call("delegate", ROUTER, { request: "修一下登录页", speculative: true, reason: REASON })).toContain(
-        "必须带 trigger_id",
-      )
-      const key = await event(host)
-      expect(await host.call("delegate", ROUTER, { trigger_id: key, speculative: true })).toContain("要写 reason")
-      expect(await host.call("delegate", ROUTER, { trigger_id: key, speculative: true, reason: "因".repeat(201) })).toContain(
-        "上限 200",
-      )
-      expect(host.tickets()).toEqual([])
-      expect(host.worktrees.created).toEqual([])
-    })
-
-    it("工作树建不出来：拒绝，不退回共用目录", async () => {
-      const host = await boot({ options: AUTO, worktreeError: "not a git repository" })
-      const key = await event(host)
-      const reply = await host.call("delegate", ROUTER, { trigger_id: key, speculative: true, reason: REASON })
-      expect(reply).toContain("not a git repository")
-      expect(reply).toContain("必须在独立工作树里做")
-      expect(host.tickets()).toEqual([])
-      expect(host.created.filter((entry) => entry.id !== ROUTER)).toEqual([])
-    })
-
-    it("同一条事件派过单就不再派，投机的也算", async () => {
-      const host = await boot({ options: AUTO })
-      const ticket = await speculate(host)
-      const key = ticket.origin!.triggerKey
-      expect(await host.call("delegate", ROUTER, { trigger_id: key })).toContain("已经派过单了")
-      expect(await host.call("delegate", ROUTER, { trigger_id: key, speculative: true, reason: REASON })).toContain(
-        "已经派过单了",
-      )
-    })
+    }
   })
 
-  describe("名额", () => {
-    it("投机满了再派投机被拒，普通派单不受影响", async () => {
-      const host = await boot({ options: { ...AUTO, maxSpeculative: 1, maxWorkers: 1 } })
-      const first = await speculate(host)
-      const key = await event(host, "im-msg-2")
+  it("之后建的会话不带着宿主追加进来的那些规则的重复份", async () => {
+    const first = await boot({ appendToAgentRules: GLOBAL })
+    const second = await boot({ alongside: first, directory: "/tmp/superagent-notes", appendToAgentRules: GLOBAL })
 
-      const reply = await host.call("delegate", ROUTER, { trigger_id: key, speculative: true, reason: REASON })
-      expect(reply).toContain("投机名额已满")
-      expect(reply).toContain(first.id)
-      expect(await host.call("delegate", ROUTER, { request: "用户明确要的事" })).toContain("已派单")
-    })
+    await second.call("router", routerSessionID("/tmp/superagent-notes"), { action: "new" })
+    const fresh = second.router()!.current
+    expect(count(second.permissionsOf.get(fresh)!)).toBe(1)
 
-    it("普通名额满了，投机仍可派；health 分开算", async () => {
-      const host = await boot({ options: { ...AUTO, maxWorkers: 1 } })
-      await delegate(host)
-      expect(await host.call("delegate", ROUTER, { request: "另一件事" })).toContain("已达并发上限")
-      const ticket = await speculate(host)
+    const ticket = await delegate(first)
+    expect(count(first.permissionsOf.get(ticket.workerSessionID)!)).toBe(1)
+  })
+})
 
-      const health = JSON.parse(await host.call("health", ROUTER))
-      expect(health.running).toBe(1)
-      expect(health.speculation).toMatchObject({
-        mode: "auto",
-        effective: "auto",
-        rules: 1,
-        running: 1,
-        max: 1,
-        budget_minutes: 30,
-      })
-      expect(health.speculation.tickets.join("")).toContain(ticket.id)
-    })
+describe("模型失败自动切换（接在插件上）", () => {
+  const LAN = { providerID: "other-llm", id: "deepseek-v4.1-flash" }
+  const PUBLIC = { providerID: "ikundspro", id: "deepseek-flash" }
+
+  afterEach(() => resetFailoverState())
+
+  it("workerModel 写成列表：派单用第一个；它连不上两次就换下一个，并立刻重试", async () => {
+    const host = await boot({ options: { workerModel: ["other-llm/deepseek-v4.1-flash", "ikundspro/deepseek-flash"] } })
+    const ticket = await delegate(host)
+    expect(host.created.find((c) => c.id === ticket.workerSessionID)?.model).toEqual(LAN)
+
+    // 宿主的 attempt 是接下来第几次尝试：第一次失败后是 2。
+    expect(await host.retry(ticket.workerSessionID, LAN, 2)).toEqual({ retry: true, delay: 2_000 })
+    expect(await host.retry(ticket.workerSessionID, LAN, 3)).toEqual({ retry: true, delay: 0 })
+    expect(host.switches).toEqual([{ sessionID: ticket.workerSessionID, model: PUBLIC }])
+
+    // 冷却期间的新单直接用下一家。
+    const next = await delegate(host, "再做一件事")
+    expect(host.created.find((c) => c.id === next.workerSessionID)?.model).toEqual(PUBLIC)
+
+    const health = JSON.parse(await host.call("health", ROUTER)) as { failover: { active: boolean; recent: unknown[]; cooling: object } }
+    expect(health.failover.active).toBe(true)
+    expect(health.failover.recent).toMatchObject([{ who: ticket.id, outcome: "switched" }])
+    expect(Object.keys(health.failover.cooling)).toEqual(["other-llm"])
   })
 
-  describe("汇报", () => {
-    it("progress：只记录，不到 Router", async () => {
-      const host = await boot({ options: AUTO })
-      const ticket = await speculate(host)
-      const reply = await host.call("report", ticket.workerSessionID, { status: "progress", message: "复现了" })
-      await quiet()
-      await drained(host)
-
-      expect(reply).toContain("进展不转给 Router")
-      expect(host.ticket(ticket.id).report).toMatchObject({ status: "progress", message: "复现了" })
-      expect(host.ticket(ticket.id).state).toBe("open")
-      expect(aboutTicket(host, ticket)).toEqual([])
-    })
-
-    it("question：被拒，告诉它报 dropped；工单不动", async () => {
-      const host = await boot({ options: AUTO })
-      const ticket = await speculate(host)
-      const reply = await host.call("report", ticket.workerSessionID, { status: "question", message: "要不要改接口？" })
-
-      expect(reply).toContain("投机任务")
-      expect(reply).toContain("dropped")
-      expect(host.ticket(ticket.id)).toEqual(ticket)
-      expect(host.effectKeys()).toEqual([])
-    })
-
-    it.each(["failed", "dropped"] as const)("%s：无声丢弃，工作树被删，Router 什么都没收到", async (status) => {
-      const host = await boot({ options: AUTO })
-      const ticket = await speculate(host)
-      const reply = await host.call("report", ticket.workerSessionID, { status, message: "复现不了，可能是用户环境问题" })
-      await quiet()
-
-      expect(reply).toContain("工单已丢弃")
-      const after = host.ticket(ticket.id)
-      expect(after.state).toBe("dropped")
-      expect(after.report).toMatchObject({ status, message: "复现不了，可能是用户环境问题" })
-      expect(host.worktrees.removed).toEqual([ticket.directory])
-      expect(host.effectKeys()).toEqual([])
-      expect(aboutTicket(host, ticket)).toEqual([])
-      // 终态：之后的汇报一律不收。
-      expect(await host.call("report", ticket.workerSessionID, { status: "done", message: "其实修好了" })).toContain("已经结束")
-      expect(host.ticket(ticket.id).state).toBe("dropped")
-    })
-
-    it("done：叫醒 Router，标着「提前做好了（没人要求）」，工作树保留", async () => {
-      const host = await boot({ options: AUTO })
-      const ticket = await speculate(host)
-      await host.call("report", ticket.workerSessionID, { status: "done", message: "空指针，补了判空和测试，分支 fix-login" })
-      await drained(host)
-
-      expect(host.ticket(ticket.id).state).toBe("done")
-      const told = aboutTicket(host, ticket)
-      expect(told).toHaveLength(1)
-      expect(told[0]!.via).toBe("prompt")
-      expect(told[0]!.text).toContain("提前做好了（没人要求）")
-      expect(told[0]!.text).toContain(REASON)
-      expect(told[0]!.text).toContain(ticket.directory!)
-      expect(told[0]!.text).toContain("空指针，补了判空和测试")
-      expect(host.worktrees.removed).toEqual([])
-    })
-
-    it("done 的正文照常截断", async () => {
-      const host = await boot({ options: { ...AUTO, reportLimit: 50 } })
-      const ticket = await speculate(host)
-      await host.call("report", ticket.workerSessionID, { status: "done", message: "长".repeat(300) })
-      await drained(host)
-      const text = aboutTicket(host, ticket)[0]!.text
-      expect(text).toContain("superagent_ticket_detail")
-      expect(text).not.toContain("长".repeat(100))
-    })
-
-    it("Router 换过之后：done 投给现在的 Router", async () => {
-      const host = await boot({ options: AUTO })
-      const ticket = await speculate(host)
-      await host.call("router", ROUTER, { action: "new" })
-      const next = host.router()!.current
-      await host.call("report", ticket.workerSessionID, { status: "done", message: "修好了" })
-      await drained(host)
-      expect(aboutTicket(host, ticket, next).some((entry) => entry.text.includes("提前做好了"))).toBe(true)
-    })
-
-    it("普通工单报 dropped：被拒，让它用 done 或 failed", async () => {
-      const host = await boot({ options: AUTO })
-      const ticket = await delegate(host)
-      const reply = await host.call("report", ticket.workerSessionID, { status: "dropped", message: "不想做了" })
-      expect(reply).toContain("不能报 dropped")
-      expect(reply).toContain("done")
-      expect(reply).toContain("failed")
-      expect(host.ticket(ticket.id).state).toBe("open")
-      expect(host.effectKeys()).toEqual([])
-    })
+  it("只配 fallbackModels：平时用宿主默认模型，默认模型连不上才换", async () => {
+    const host = await boot({ options: { fallbackModels: "ikundspro/deepseek-flash" } })
+    const ticket = await delegate(host)
+    expect(host.created.find((c) => c.id === ticket.workerSessionID)?.model).toBeUndefined()
+    await host.retry(ticket.workerSessionID, LAN, 3)
+    expect(host.switches).toEqual([{ sessionID: ticket.workerSessionID, model: PUBLIC }])
   })
 
-  describe("没汇报就停 / 停住", () => {
-    const speculativeNudges = (host: Host, sessionID: string) =>
-      host.sentTo(sessionID).filter((entry) => entry.text.includes("这个投机任务还没有汇报"))
-
-    it("第一次照常催；再犯直接丢弃：Router 没被叫醒，工作树被删", async () => {
-      const host = await boot({ options: AUTO })
-      const ticket = await speculate(host)
-
-      await host.idle(ticket.workerSessionID)
-      await drained(host)
-      expect(speculativeNudges(host, ticket.workerSessionID)).toHaveLength(1)
-      expect(speculativeNudges(host, ticket.workerSessionID)[0]!.text).toContain("dropped")
-      expect(host.ticket(ticket.id).state).toBe("open")
-
-      await host.idle(ticket.workerSessionID)
-      await quiet()
-
-      const after = host.ticket(ticket.id)
-      expect(after.state).toBe("dropped")
-      expect(after.dropReason).toBe("没汇报就停了")
-      expect(host.worktrees.removed).toEqual([ticket.directory])
-      expect(aboutTicket(host, ticket)).toEqual([])
-      expect(host.effectKeys()).toEqual([])
-    })
-
-    it("删工作树失败只记日志，工单照样是 dropped", async () => {
-      const host = await boot({ options: AUTO })
-      const ticket = await speculate(host)
-      ;(host.ctx as unknown as { worktree: { remove: () => Promise<void> } }).worktree.remove = async () => {
-        throw new Error("directory busy")
-      }
-      const errors = vi.spyOn(console, "error").mockImplementation(() => {})
-      try {
-        await host.call("report", ticket.workerSessionID, { status: "dropped", message: "不值得" })
-        expect(host.ticket(ticket.id).state).toBe("dropped")
-        expect(errors.mock.calls.map((call) => call.join(" ")).join("\n")).toContain("directory busy")
-      } finally {
-        errors.mockRestore()
-      }
-    })
-
-    it("异常停住（空闲钩子没来）：同样直接丢弃，不上报", () =>
-      withFakeTimers(async () => {
-        const host = await boot({ options: AUTO })
-        const ticket = await speculate(host)
-        await host.status(ticket.workerSessionID, "busy")
-        await host.status(ticket.workerSessionID, "idle")
-        await vi.advanceTimersByTimeAsync(HALT_WAIT_MS)
-
-        const after = host.ticket(ticket.id)
-        expect(after.state).toBe("dropped")
-        expect(after.dropReason).toBe("停住了，没有汇报")
-        expect(host.worktrees.removed).toEqual([ticket.directory])
-        expect(haltedTo(host, ROUTER)).toEqual([])
-        expect(aboutTicket(host, ticket)).toEqual([])
-      }))
+  it("Router 也会被换", async () => {
+    const host = await boot({ options: { fallbackModels: ["ikundspro/deepseek-flash"] } })
+    await host.retry(ROUTER, LAN, 3)
+    expect(host.switches).toEqual([{ sessionID: ROUTER, model: PUBLIC }])
   })
 
-  describe("时间预算", () => {
-    const MIN = 60_000
-
-    it.each([
-      ["Watchdog 开着（默认 5 分钟一轮）", {}],
-      ["watchdogIntervalMinutes: 0", { watchdogIntervalMinutes: 0 }],
-    ])("%s：超过预算 → 会话被中断、dropped、工作树被删", (_name, extra) =>
-      withFakeTimers(async () => {
-        const host = await boot({ options: { ...AUTO, speculativeMinutes: 10, ...extra } })
-        const ticket = await speculate(host)
-        const normal = await delegate(host)
-
-        await vi.advanceTimersByTimeAsync(9 * MIN)
-        expect(host.ticket(ticket.id).state).toBe("open")
-
-        await vi.advanceTimersByTimeAsync(7 * MIN)
-        const after = host.ticket(ticket.id)
-        expect(after.state).toBe("dropped")
-        expect(after.dropReason).toContain("超过时间预算")
-        expect(host.interrupts).toContain(ticket.workerSessionID)
-        expect(host.worktrees.removed).toEqual([ticket.directory])
-        expect(aboutTicket(host, ticket)).toEqual([])
-        // 普通工单不受预算影响。
-        expect(host.ticket(normal.id).state).toBe("open")
-        expect(host.interrupts).not.toContain(normal.workerSessionID)
-      }))
-
-    it("observe / off 时不起预算检查", () =>
-      withFakeTimers(async () => {
-        const host = await boot({ options: { speculation: "observe", speculationRules: RULES, watchdogIntervalMinutes: 0 } })
-        const ticket = await delegate(host)
-        await vi.advanceTimersByTimeAsync(60 * MIN)
-        expect(host.ticket(ticket.id).state).toBe("open")
-        expect(host.interrupts).toEqual([])
-      }))
+  it("用户自己开的会话不碰", async () => {
+    const host = await boot({ options: { fallbackModels: ["ikundspro/deepseek-flash"] } })
+    const mine = host.openSession("ses_mine")
+    expect(await host.retry(mine, LAN, 5)).toEqual({ retry: true, delay: 2_000 })
+    expect(host.switches).toEqual([])
   })
 
-  describe("Watchdog", () => {
-    const MIN = 60_000
+  it("什么模型都没配：不挂钩子，health 说明为什么", async () => {
+    const host = await boot()
+    const ticket = await delegate(host)
+    expect(await host.retry(ticket.workerSessionID, LAN, 5)).toEqual({ retry: true, delay: 2_000 })
+    const health = JSON.parse(await host.call("health", ROUTER)) as { failover: { active: boolean; reason: string } }
+    expect(health.failover.active).toBe(false)
+    expect(health.failover.reason).toContain("fallbackModels")
+  })
+})
 
-    it("投机工单卡住不产生信号，不叫醒 Watchdog", async () => {
-      const host = await boot({ options: AUTO })
-      const ticket = await speculate(host)
-      const since = Date.now() - 40 * MIN
-      host.kv[`ticket/${ticket.id}`] = { ...host.ticket(ticket.id), updatedAt: since }
-      const activity = new Map([[ticket.workerSessionID, { status: "busy" as const, since }]])
-
-      const outcome = await watchdogTick(host.ctx, {
-        activity: { get: (id) => activity.get(id), snapshot: () => activity },
-        thresholds: DEFAULT_THRESHOLDS,
-      })
-
-      expect(outcome).toEqual({ kind: "quiet", signals: 0 })
-      expect(host.kv["state/watchdog"]).toBeUndefined()
-      expect(JSON.parse(await host.call("health", ROUTER)).watchdog.signals).toEqual([])
-    })
-
-    it("Watchdog 不能 escalate 投机工单；它的 tell 不算接手", async () => {
-      const host = await boot({ options: AUTO })
-      const ticket = await speculate(host)
-      const watchdog = installWatchdog(host)
-
-      const refused = await host.call("escalate", watchdog, { ticket_id: ticket.id, reason: "跑了很久" })
-      expect(refused).toContain("是投机工单")
-      expect(host.ticket(ticket.id).state).toBe("open")
-
-      expect(await host.call("tell", watchdog, { ticket_id: ticket.id, message: "你在重复同一条命令" })).toContain("已投递")
-      expect(host.ticket(ticket.id).speculative).toBe(true)
-      expect(host.updates.filter((entry) => entry.sessionID === ticket.workerSessionID)).toEqual([])
-      await drained(host)
-      expect(aboutTicket(host, ticket)).toEqual([])
-    })
+describe("调度会话动手的工具闸（接在插件上）", () => {
+  it("只挂了 super-router agent 的会话开子代理：拒绝，不执行", async () => {
+    const host = await boot()
+    const probe = host.openSession("ses_probe")
+    expect(await host.builtin("subagent", { sessionID: probe, agent: ROUTER_AGENT_ID })).toContain("拒绝执行 subagent")
+    expect(host.builtinCalls).toEqual([])
   })
 
-  describe("被接手之后", () => {
-    it("Router tell：标记去掉、权限恢复成普通 worker 的；之后的 question 正常转给 Router", async () => {
-      const host = await boot({ options: AUTO })
-      const ticket = await speculate(host)
-
-      const reply = await host.call("tell", ROUTER, { ticket_id: ticket.id, message: "用户说要这个修复，顺便补个回归测试" })
-      expect(reply).toContain("由你接手")
-      expect(reply).toContain("限制已解除")
-
-      const after = host.ticket(ticket.id)
-      expect(after.speculative).toBeUndefined()
-      expect(after.speculationReason).toBe(REASON)
-      const update = host.updates.find((entry) => entry.sessionID === ticket.workerSessionID)
-      expect(update).toBeDefined()
-      const rules = host.permissionsOf.get(ticket.workerSessionID)!
-      expect(effectOf(rules, "shell", "git push origin fix-login")).toBe("allow")
-      expect(effectOf(rules, "shell", "gh pr create")).toBe("allow")
-      // 有人接手了，可以问人了。
-      expect(effectOf(rules, "question", "*")).toBe("allow")
-
-      await drained(host)
-      expect(host.sentTo(ticket.workerSessionID).at(-1)!.text).toContain("现在有人接手了")
-
-      await host.call("report", ticket.workerSessionID, { status: "question", message: "回归测试放哪个目录？" })
-      await drained(host)
-      expect(host.ticket(ticket.id).state).toBe("attention")
-      expect(aboutTicket(host, ticket).at(-1)!.text).toContain("需要你决定")
-      // 之后它的工作树按普通工单处理：停掉不删。
-      await host.call("stop_ticket", ROUTER, { ticket_id: ticket.id })
-      expect(host.worktrees.removed).toEqual([])
-    })
-
-    it("对 done 的投机工单 tell：重新打开并接手", async () => {
-      const host = await boot({ options: AUTO })
-      const ticket = await speculate(host)
-      await host.call("report", ticket.workerSessionID, { status: "done", message: "修好了" })
-      await drained(host)
-
-      expect(await host.call("tell", ROUTER, { ticket_id: ticket.id, message: "再加一个测试" })).toContain("重新打开")
-      expect(host.ticket(ticket.id)).toMatchObject({ state: "open" })
-      expect(host.ticket(ticket.id).speculative).toBeUndefined()
-    })
-
-    it("恢复权限失败：只记日志，回复里说明权限可能没恢复，接手照样生效", async () => {
-      const host = await boot({ options: AUTO })
-      const ticket = await speculate(host)
-      host.failingUpdates.add(ticket.workerSessionID)
-      const errors = vi.spyOn(console, "error").mockImplementation(() => {})
-      try {
-        const reply = await host.call("tell", ROUTER, { ticket_id: ticket.id, message: "接着做" })
-        expect(reply).toContain("没能把 worker 的权限恢复")
-        expect(host.ticket(ticket.id).speculative).toBeUndefined()
-        expect(errors).toHaveBeenCalled()
-      } finally {
-        errors.mockRestore()
-      }
-    })
-
-    it("对 dropped 的工单 tell 被拒；同一条事件可以不标投机重新派", async () => {
-      const host = await boot({ options: AUTO })
-      const ticket = await speculate(host)
-      await host.call("report", ticket.workerSessionID, { status: "dropped", message: "不值得" })
-
-      const reply = await host.call("tell", ROUTER, { ticket_id: ticket.id, message: "用户其实想要" })
-      expect(reply).toContain("已经丢弃")
-      expect(reply).toContain("重新派单")
-      expect(host.ticket(ticket.id).state).toBe("dropped")
-      expect(host.effectKeys()).toEqual([])
-
-      const key = ticket.origin!.triggerKey
-      expect(await host.call("delegate", ROUTER, { trigger_id: key, speculative: true, reason: REASON })).toContain(
-        "已经派过单了",
-      )
-      expect(await host.call("delegate", ROUTER, { trigger_id: key })).toContain("已派单")
-    })
-
-    it("stop_ticket：照常停，并删工作树", async () => {
-      const host = await boot({ options: AUTO })
-      const ticket = await speculate(host)
-      const reply = await host.call("stop_ticket", ROUTER, { ticket_id: ticket.id })
-      expect(reply).toContain("工作树已一并删掉")
-      expect(host.ticket(ticket.id).state).toBe("stopped")
-      expect(host.worktrees.removed).toEqual([ticket.directory])
-    })
+  it("Router 会话就算 agent 被切成 build，也不能跑 shell", async () => {
+    const host = await boot()
+    expect(await host.builtin("shell", { sessionID: ROUTER, agent: "build" })).toContain("拒绝执行 shell")
   })
 
-  describe("重启", () => {
-    it("open 的投机工单直接 dropped，不续跑；普通工单照常续跑", async () => {
-      const first = await boot({ options: AUTO })
-      const ticket = await speculate(first)
-      const normal = await delegate(first)
-      const sentBefore = first.sentTo(ticket.workerSessionID).length
-
-      const second = await boot({ restartOf: first, options: AUTO })
-      await drained(second)
-
-      const after = second.ticket(ticket.id)
-      expect(after.state).toBe("dropped")
-      expect(after.dropReason).toContain("重启")
-      expect(second.worktrees.removed).toEqual([ticket.directory])
-      expect(second.sentTo(ticket.workerSessionID)).toHaveLength(0)
-      expect(first.sentTo(ticket.workerSessionID)).toHaveLength(sentBefore)
-      expect(second.sentTo(normal.workerSessionID).some((entry) => entry.text.includes("进程重启过"))).toBe(true)
-    })
-  })
-
-  describe("可见性", () => {
-    it("tickets、ticket_detail 看得出投机；新 Router 的交接说明里也标出来", async () => {
-      const host = await boot({ options: AUTO })
-      const ticket = await speculate(host)
-
-      const list = await host.call("tickets", ROUTER)
-      expect(list).toContain("[投机：没人要求]")
-      expect(list).toContain(`投机理由: ${REASON}`)
-      expect(JSON.parse(await host.call("ticket_detail", ROUTER, { ticket_id: ticket.id })).speculative).toBe(true)
-
-      await host.call("router", ROUTER, { action: "new" })
-      const next = host.router()!.current
-      await drained(host)
-      const handoff = host.sentTo(next).find((entry) => entry.text.startsWith("[交接]"))!
-      expect(handoff.text).toContain(`${ticket.id}「`)
-      expect(handoff.text).toContain("投机：没人要求")
-    })
-
-    it("丢弃之后 tickets 里写着原因", async () => {
-      const host = await boot({ options: AUTO })
-      const ticket = await speculate(host)
-      await host.idle(ticket.workerSessionID)
-      await drained(host)
-      await host.idle(ticket.workerSessionID)
-      expect(await host.call("tickets", ROUTER)).toContain("丢弃原因: 没汇报就停了")
-    })
+  it("worker 和用户自己的会话照常执行；只读工具不拦", async () => {
+    const host = await boot()
+    const ticket = await delegate(host)
+    expect(await host.builtin("shell", { sessionID: ticket.workerSessionID, agent: "build" })).toBe("shell ran")
+    expect(await host.builtin("edit", { sessionID: host.openSession("ses_mine"), agent: "build" })).toBe("edit ran")
+    expect(await host.builtin("read", { sessionID: ROUTER, agent: ROUTER_AGENT_ID })).toBe("read ran")
+    const health = JSON.parse(await host.call("health", ROUTER)) as { dispatcher_guard: string[] }
+    expect(health.dispatcher_guard).toEqual(["shell", "edit", "write", "subagent"])
   })
 })

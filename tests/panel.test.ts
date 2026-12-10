@@ -218,17 +218,14 @@ describe("面板脚本", () => {
     expect(text(view.node("receipts"))).toContain("PR 有新评论")
   })
 
-  it("投机工单、dropped 状态和「本会提前做」都显示出来", async () => {
+  it("旧数据里的 dropped 状态照样显示", async () => {
     const view = await renderAt("/", {
       ...BOARD,
-      tickets: [{ id: "T-2", title: "登录 500", state: "dropped", updatedAt: NOW, needsPerson: false, speculative: true }],
-      receipts: [{ ...BOARD.receipts[0], wouldSpeculate: { at: NOW, reason: "命中规则 1" } }],
+      tickets: [{ id: "T-2", title: "登录 500", state: "dropped", updatedAt: NOW, needsPerson: false }],
     })
     const row = view.node("tickets").children[0]
-    expect(text(row)).toContain("投机")
     expect(text(row)).toContain("dropped")
     expect(row?.children[2]?.children[0]?.className).toBe("state state-dropped")
-    expect(text(view.node("receipts"))).toContain("本会提前做：命中规则 1")
   })
 
   it("详情页渲染元信息、汇报全文、插话与队列消息", async () => {

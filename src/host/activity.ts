@@ -1,13 +1,18 @@
 /**
- * 会话状态监听：不用模型，只听宿主的 `session.status` 事件，在内存里记下每个会话
- * 现在是 idle / busy / retry、从什么时候起。
+ * 会话状态监听：不用模型，只听宿主的事件流，在内存里记下每个会话现在是 idle / busy / retry、
+ * 从什么时候起，并认出「不是正常收尾的停住」。
  *
  * 它补空闲钩子（`watch.ts`）的一个洞：宿主在会话被中断、或模型调用失败之后不触发
- * `experimental.idle`，于是 worker 停住了、工单还挂在 `open`，没有人知道。状态事件在这些
- * 情况下照样会来，所以在这里认：变成 idle、过一小会儿还是 idle、而钩子没来过，就是这种停法。
+ * `experimental.idle`，于是 worker 停住了、工单还挂在 `open`，没有人知道。
  *
- * 内存表也给 Watchdog 的信号用（worker 一直 busy 多久、重试多久）。只记插件启动之后的变化，
- * 重启后在下一次状态变化之前，所有会话都是「未知」。
+ * 听的是 `session.execution.*`，不是 `session.status`。类型定义里两种都有，但实测这个宿主
+ * （2.5.1）一条 `session.status` 都不发——第一版听的是它，于是订阅成功、`listening` 是 true，
+ * 却永远收不到任何东西：异常停住发现不了，Watchdog 的「卡住」「在重试」信号也永远不触发。
+ * `session.execution.*` 是实际在发的，而且说得更准：一次执行是成功结束、失败、还是被中断
+ * （连原因都带着），不用再靠「变 idle 了而钩子没来」去猜。
+ *
+ * 内存表也给 Watchdog 的信号用。只记插件启动之后的变化，重启后在下一次执行开始之前，
+ * 所有会话都是「未知」。
  */
 import { effectID, isDead, newEffect } from "../core/effects.js"
 import { reportTarget } from "../core/routing.js"
@@ -15,13 +20,13 @@ import { onWorkerHalted } from "../core/tickets.js"
 import type { ActivityEntry, ActivityStatus } from "../core/watchdog.js"
 import { enqueue } from "./queue.js"
 import type { Ctx } from "./sessions.js"
-import { settleDropped } from "./speculation.js"
 import { findByWorkerSession, getRouterRecord, listEffects, saveTicket } from "./store.js"
 
-/** worker 变成 idle 之后等多久再判：空闲钩子和状态事件谁先到没有保证，给钩子留时间。 */
+/**
+ * 认定停住之后等多久再处理。`stop_ticket` 是先中断会话、再把工单存成 stopped——
+ * 中断事件可能比工单落盘先到，马上判的话会把一张正在被停掉的工单当成异常停住上报。
+ */
 export const DEFAULT_HALT_DELAY_MS = 5_000
-/** 钩子处理过的空闲，在这个时间窗内都算「处理过了」。 */
-export const DEFAULT_HANDLED_GRACE_MS = 30_000
 
 /** 读状态的那一面：Watchdog、工具只需要这些。 */
 export interface ActivityView {
@@ -30,53 +35,99 @@ export interface ActivityView {
 }
 
 export interface ActivityMonitor extends ActivityView {
-  /** 有没有在听：订阅失败、或者事件流结束了，就是 false。 */
+  /** 订阅有没有建起来：订阅失败、或者事件流结束了，就是 false。建起来不等于收得到东西，看 `seen()`。 */
   listening(): boolean
-  /** 空闲钩子处理了这个会话的这次空闲，状态监听不要再管。 */
-  markHandled(sessionID: string): void
+  /** 一共认出过多少条会话执行事件。一直是 0，说明这个宿主不发我们听的这些事件。 */
+  seen(): number
   stop(): Promise<void>
 }
 
 export interface ActivityOptions {
   readonly haltDelayMs?: number
-  readonly handledGraceMs?: number
 }
 
-export type HaltOutcome = "not-idle" | "handled" | "not-a-worker" | "pending-input" | "ignored" | "escalated" | "dropped"
+export type HaltOutcome = "not-idle" | "not-a-worker" | "pending-input" | "ignored" | "escalated"
 
 const describe = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
-/** 从事件里取出会话 id 和状态；形状对不上就当没看见。 */
-function readStatus(event: unknown): { sessionID: string; status: ActivityStatus } | undefined {
+/** 我们听的事件。订阅时把它们列出来；宿主不按类型过滤也没关系，下面还会再认一遍。 */
+const EVENT_TYPES = [
+  "session.execution.started",
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+  "session.retry.scheduled",
+] as const
+
+type Reading =
+  | { readonly sessionID: string; readonly kind: "started" | "succeeded" | "retry" }
+  /** 不是正常收尾：`cause` 是给人看的原因。 */
+  | { readonly sessionID: string; readonly kind: "halted"; readonly cause: string }
+  /** 停了，但不需要管：马上会有新的一次执行，或者整个服务正在关。 */
+  | { readonly sessionID: string; readonly kind: "stopped" }
+
+function errorText(error: unknown): string {
+  if (typeof error === "string") return error
+  if (typeof error === "object" && error !== null) {
+    const message = (error as { message?: unknown }).message
+    if (typeof message === "string" && message) return message
+    try {
+      return JSON.stringify(error)
+    } catch {
+      return String(error)
+    }
+  }
+  return String(error ?? "")
+}
+
+/** 从事件里认出会话和发生了什么；形状对不上、或者不是我们听的类型，就当没看见。 */
+function readEvent(event: unknown): Reading | undefined {
   if (typeof event !== "object" || event === null) return undefined
-  const e = event as { type?: unknown; data?: { sessionID?: unknown; status?: { type?: unknown } } }
-  if (e.type !== "session.status") return undefined
+  const e = event as { type?: unknown; data?: { sessionID?: unknown; reason?: unknown; error?: unknown } }
   const sessionID = e.data?.sessionID
-  const status = e.data?.status?.type
   if (typeof sessionID !== "string") return undefined
-  if (status !== "idle" && status !== "busy" && status !== "retry") return undefined
-  return { sessionID, status }
+  switch (e.type) {
+    case "session.execution.started":
+      return { sessionID, kind: "started" }
+    case "session.execution.succeeded":
+      return { sessionID, kind: "succeeded" }
+    case "session.retry.scheduled":
+      return { sessionID, kind: "retry" }
+    case "session.execution.failed":
+      return { sessionID, kind: "halted", cause: `模型调用失败：${errorText(e.data?.error).slice(0, 200)}` }
+    case "session.execution.interrupted": {
+      const reason = e.data?.reason
+      // superseded：有新输入顶掉了当前这次执行，紧接着就是下一次，不是停住。
+      // shutdown：服务在关，重启后的恢复会处理，这时上报也送不出去。
+      if (reason === "superseded" || reason === "shutdown") return { sessionID, kind: "stopped" }
+      return {
+        sessionID,
+        kind: "halted",
+        cause: reason === "inactivity" ? "太久没有动静，被宿主中断了" : "被中断了（可能是有人手动停的）",
+      }
+    }
+    default:
+      return undefined
+  }
 }
 
 export function startActivity(ctx: Ctx, options: ActivityOptions = {}): ActivityMonitor {
   const haltDelayMs = options.haltDelayMs ?? DEFAULT_HALT_DELAY_MS
-  const graceMs = options.handledGraceMs ?? DEFAULT_HANDLED_GRACE_MS
 
   const states = new Map<string, ActivityEntry>()
-  const handled = new Map<string, number>()
   const timers = new Set<ReturnType<typeof setTimeout>>()
   const controller = new AbortController()
   let stopped = false
   let listening = false
+  let seen = 0
   let iterator: AsyncIterator<unknown> | undefined
 
-  const checkHalted = async (sessionID: string, idleSince: number): Promise<HaltOutcome> => {
+  const checkHalted = async (sessionID: string, idleSince: number, cause: string): Promise<HaltOutcome> => {
     const entry = states.get(sessionID)
-    // 这期间又跑起来了（被 tell、被催、被人叫醒），或者已经是另一次空闲：都不是这一次的事。
+    // 这期间又跑起来了（被 tell、被人叫醒），或者已经是另一次停住：都不是这一次的事。
     if (!entry || entry.status !== "idle" || entry.since !== idleSince) return "not-idle"
-    const at = handled.get(sessionID)
-    if (at !== undefined && at >= idleSince - graceMs) return "handled"
 
+    // 事件是整个服务的，不分工作区：别的工作区的会话在我们的存储里查不到工单，到这里就结束了。
     const ticket = await findByWorkerSession(ctx.storage, sessionID)
     if (!ticket) return "not-a-worker"
     // 还有消息在路上：送到之后它会再跑一轮，那一轮结束再说。
@@ -84,13 +135,8 @@ export function startActivity(ctx: Ctx, options: ActivityOptions = {}): Activity
     if (effects.some((effect) => effect.sessionID === sessionID && !isDead(effect))) return "pending-input"
 
     const now = Date.now()
-    const verdict = onWorkerHalted(ticket, now)
+    const verdict = onWorkerHalted(ticket, now, cause)
     if (verdict.kind === "ignore") return "ignored"
-    // 投机工单停住了：不上报，直接丢掉并删工作树。
-    if (verdict.kind === "drop") {
-      await settleDropped(ctx, verdict.ticket)
-      return "dropped"
-    }
     await saveTicket(ctx.storage, verdict.ticket)
     try {
       await enqueue(
@@ -113,36 +159,54 @@ export function startActivity(ctx: Ctx, options: ActivityOptions = {}): Activity
     return "escalated"
   }
 
-  const onStatus = (sessionID: string, status: ActivityStatus): void => {
+  const setStatus = (sessionID: string, status: ActivityStatus): number => {
     const previous = states.get(sessionID)
-    if (previous?.status === status) return
+    // 状态没变就不动 `since`：连着几次重试，要算的是从第一次开始卡了多久。
+    if (previous?.status === status) return previous.since
     const since = Date.now()
     states.set(sessionID, { status, since })
-    // 又跑起来了：之前那次空闲钩子的记录作废，下一次停住要重新判。
-    if (status !== "idle") {
-      handled.delete(sessionID)
-      return
+    return since
+  }
+
+  const onReading = (reading: Reading): void => {
+    seen += 1
+    switch (reading.kind) {
+      case "started":
+        setStatus(reading.sessionID, "busy")
+        return
+      case "retry":
+        setStatus(reading.sessionID, "retry")
+        return
+      case "succeeded":
+      case "stopped":
+        // 正常收尾归空闲钩子管（没汇报就停会被它催）；这里只更新状态。
+        setStatus(reading.sessionID, "idle")
+        return
+      case "halted": {
+        const since = setStatus(reading.sessionID, "idle")
+        const { sessionID, cause } = reading
+        const timer = setTimeout(() => {
+          timers.delete(timer)
+          if (stopped) return
+          checkHalted(sessionID, since, cause).catch((error) => {
+            console.error("[superagent] 处理停住的 worker 时出错：", describe(error))
+          })
+        }, haltDelayMs)
+        timers.add(timer)
+      }
     }
-    const timer = setTimeout(() => {
-      timers.delete(timer)
-      if (stopped) return
-      checkHalted(sessionID, since).catch((error) => {
-        console.error("[superagent] 判断 worker 是否停住时出错：", describe(error))
-      })
-    }, haltDelayMs)
-    timers.add(timer)
   }
 
   const loop = (async () => {
     try {
-      const iterable = ctx.event.subscribe({ types: ["session.status"], signal: controller.signal } as never)
+      const iterable = ctx.event.subscribe({ types: [...EVENT_TYPES], signal: controller.signal } as never)
       iterator = (iterable as AsyncIterable<unknown>)[Symbol.asyncIterator]()
       listening = true
       while (!stopped) {
         const next = await iterator.next()
         if (next.done) break
-        const parsed = readStatus(next.value)
-        if (parsed) onStatus(parsed.sessionID, parsed.status)
+        const reading = readEvent(next.value)
+        if (reading) onReading(reading)
       }
     } catch (error) {
       // 停止时 abort 会让等待中的 next() 抛出来，那是正常收尾。
@@ -158,9 +222,7 @@ export function startActivity(ctx: Ctx, options: ActivityOptions = {}): Activity
     get: (sessionID) => states.get(sessionID),
     snapshot: () => new Map(states),
     listening: () => listening,
-    markHandled(sessionID) {
-      handled.set(sessionID, Date.now())
-    },
+    seen: () => seen,
     async stop() {
       if (stopped) return
       stopped = true

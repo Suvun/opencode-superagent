@@ -198,10 +198,38 @@ await ctx.tool.transform((editor) => {
 })
 ```
 
-Not exercised in this repo: testing it requires a real tool call, which needs a
-model turn. Prefer a permission rule whenever the condition is expressible as
-`action` + `resource` (whole-value wildcards such as `git push *`); reach for
-the wrapper only when the decision depends on the call's arguments.
+Used by `src/host/guard.ts` to refuse `shell`/`edit`/`write`/`execute`/`subagent`
+for dispatcher sessions (Router / Watchdog), because permission rules alone are
+overridden by user-global rules appended after the agent's rules. Exercised only
+against a fake editor; not yet observed on a real model-issued call. Unknown:
+whether the transform runs once per workspace plugin instance or once per
+server (the wrapper marks itself so a replay doesn't double-wrap).
+
+## Retry hook (model failover)
+
+`ctx.session.hook("retry", cb)` — verified on the real host (2026-12-10): a
+worker on a provider pointing at a closed port got `provider.transport`
+(`ECONNREFUSED`), the hook called `switchModel`, and the very next attempt ran on
+the new model (a `model-switched` message appears in the session).
+`attempt` is the number of the attempt about to be made, not the failures so far:
+the host's counter starts at 1 and is incremented before the hook runs, so the
+first call after the first failure carries `attempt: 2`.
+The host calls it before retrying a failed model call with
+`{ sessionID, agent, model, error: { type, message, status?, retryAfterMs? }, attempt, decision }`;
+the callback may set `decision = { retry: false }` or `{ retry: true, delay }`.
+Transport/timeout/quota/5xx errors retry forever by default (seen: attempt 27
+after 10 minutes). The host re-reads the session's model before each request
+(`SessionRunnerModel.select`: session model → agent model → last model →
+default), so `switchModel` inside the hook should take effect on the next
+attempt. `experimental.model.resolve` cannot do this: it rejects a resolved
+model from a different provider. `attempt` keeps counting across a model
+switch, so `src/host/failover.ts` re-bases it per switch.
+
+A wrapped tool that refuses must **throw**, not return `{ content }`: tools with
+a declared output schema (e.g. `subagent`) turn a non-matching result into
+"Tool did not return its declared output" and the model never sees why. A thrown
+`Error` becomes `Tool.Error` with its message intact (`executePromiseTool` in
+`@opencode/plugin` promise adapter).
 
 ## Storage and queue behaviour
 
@@ -233,12 +261,13 @@ Verified in this repo, not host API facts:
 - 目标会话正在跑时：`steer` 在它当前这一步结束后送到，`queue` 等它整个回合结束才送到；会话空闲时两者没区别。
 - `tell` 用 `steer`，汇报投给 Router 用 `queue`。
 
-**`ctx.worktree.create({ projectID, from?, branch?, directory?, name? })`**（`src/host/workspace.ts`）
+**`ctx.worktree.create({ projectID, from?, branch?, directory?, name? })`**（**已不再使用**：按工单隔离工作树在 2026-12-10 移除，见 BACKLOG「已移除（项目收窄）」）
 
 - 返回值里的 `directory` 是实际建出的目录（宿主允许插件替换 worktree 策略，不一定等于传入的 `directory`）。
 - `branch` 是起点 ref，不是新分支的名字。
-- 派单半路失败时代码用 `ctx.worktree.remove({ projectID, directory, force: true })` 收掉刚建的工作树。
-  这两处调用都用了类型断言（`as never`），参数字段名没经过类型检查。
+- 删除用 `ctx.worktree.remove({ projectID, directory, force: true })`。
+  当时这两处调用都用了类型断言（`as never`），参数字段名没经过类型检查。
+- 实测（宿主 2.5.1）：宿主把每个工作树目录当成独立的位置，在那里另跑一份插件实例；建在工作树里的 worker 汇报进的是那一份。
 
 **`ctx.command.transform((editor) => editor.add({ name, description, execute }))`**（`src/index.ts` 的 `/super-router`）
 
@@ -247,11 +276,10 @@ Verified in this repo, not host API facts:
 
 **`session.update({ sessionID, title?, permissions?, archived?, metadata? })`**
 
-- 类型上可以给已有会话换 `permissions`。接管一个会话当 Router 时用它把 deny 规则写到会话上；
-  投机工单被 Router 接手后也用它把 worker 会话的权限换回普通 worker 的（去掉 `git push*` / `gh *` 的 deny）。
+- 类型上可以给已有会话换 `permissions`。接管一个会话当 Router 时用它把 deny 规则写到会话上。
   已验证过的只有建会话时传 `permissions`（见上文）；**更新已有会话的权限是否即时生效没验证**。
 
-**`session.create({ location: { directory } })`**：把会话建在指定目录里。`isolation: "worktree"` 时 worker 会话这样建在自己的工作树里。
+**`session.create({ location: { directory } })`**：把会话建在指定目录里。**已不再使用**：以前按工单隔离工作树时 worker 会话这样建在自己的工作树里，这个功能已经移除，worker 会话现在不指定目录。
 
 **`ctx.event.subscribe({ types, signal?, onActivity? })`**（`src/host/activity.ts`）
 

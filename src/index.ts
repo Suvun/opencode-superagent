@@ -9,11 +9,6 @@
  * A model-free status listener catches workers that halt without the idle
  * hook firing; a signal-driven Watchdog session looks at stuck ones.
  *
- * Speculation (off by default): when an external event matches a rule the
- * person wrote, the Router may dispatch a speculative ticket that works in its
- * own worktree and is silently dropped unless it produces something worth
- * offering.
- *
  * Deliberately not here yet: IM/GitHub adapters, replying on the source
  * channel, subscription pass-through. See BACKLOG.md.
  */
@@ -26,7 +21,6 @@ import { parseTrigger } from "./core/source.js"
 import { spill } from "./core/spill.js"
 import {
   acceptsInput,
-  adoptSpeculative,
   applyReport,
   escalateByWatchdog,
   formatReport,
@@ -44,8 +38,18 @@ import {
 import { isTerminal, needsAttention, type ReportStatus, type Ticket, type TicketOrigin } from "./core/types.js"
 import { DEFAULT_THRESHOLDS, formatDuration, type Thresholds } from "./core/watchdog.js"
 import { startActivity, summarizeMessage, type ActivityMonitor } from "./host/activity.js"
-import { DISPATCHER_PERMISSIONS } from "./host/permissions.js"
-import { parseModelRef, type ModelRef } from "./host/models.js"
+import { cloneRules, DISPATCHER_PERMISSIONS } from "./host/permissions.js"
+import { claimLegacyRecords, scopedContext } from "./host/scope.js"
+import type { ModelRef } from "./host/models.js"
+import {
+  DEFAULT_FAILOVER_ATTEMPTS,
+  DEFAULT_FAILOVER_COOLDOWN_MINUTES,
+  formatModel,
+  parseModelList,
+  type ModelChoice,
+} from "./core/failover.js"
+import { startFailover, type FailoverHandle, type FailoverRole } from "./host/failover.js"
+import { installDispatcherGuard, type GuardHandle } from "./host/guard.js"
 import { enqueue, startQueue } from "./host/queue.js"
 import { recoverTickets } from "./host/recover.js"
 import { adoptRouter, createRouter, ensureRouter, replaceRouter, ROUTER_TITLE } from "./host/router.js"
@@ -53,9 +57,7 @@ import { startServer, type EffectView, type StartedServer } from "./host/server.
 import { intake } from "./host/trigger.js"
 import { watchWorkers } from "./host/watch.js"
 import { currentSignals, startWatchdog, WATCHDOG_PERMISSIONS, type WatchdogHandle } from "./host/watchdog.js"
-import { createWorkspace, discardWorkspace } from "./host/workspace.js"
-import { notifyQuietly, SPECULATIVE_PERMISSIONS, spawnWorker, wake, type Ctx } from "./host/sessions.js"
-import { restoreWorkerPermissions, settleDropped } from "./host/speculation.js"
+import { notifyQuietly, spawnWorker, wake, type Ctx } from "./host/sessions.js"
 import {
   findByWorkerSession,
   getRouterRecord,
@@ -67,27 +69,30 @@ import {
   listEffects,
   listTickets,
   listReceipts,
-  markWouldSpeculate,
   openTickets,
   removeEffect,
   saveTicket,
   setPaused,
 } from "./host/store.js"
-import {
-  ROUTER_AGENT_ID,
-  ROUTER_SYSTEM,
-  routerSpeculationSection,
-  WATCHDOG_AGENT_ID,
-  WATCHDOG_SYSTEM,
-  workerAssignment,
-} from "./prompts.js"
+import { ROUTER_AGENT_ID, ROUTER_SYSTEM, WATCHDOG_AGENT_ID, WATCHDOG_SYSTEM, workerAssignment } from "./prompts.js"
 
 const DEFAULT_WORKER_AGENT = "build"
 
-/** 正在派单但还没落盘的数量，参与并发上限判断，堵住「检查完到建好之间」的窗口。 */
-let pendingDispatch = 0
-/** 同上，投机工单那一份。两个名额分开算，占位也分开。 */
-let pendingSpeculative = 0
+/**
+ * 正在派单但还没落盘的数量，参与并发上限判断，堵住「检查完到建好之间」的窗口。
+ *
+ * 按工作区各记一份（用隔离后的存储对象当键）：插件模块在所有工作区之间是同一份，
+ * 写成模块级变量的话，一个工作区正在派单会占掉另一个工作区的名额。
+ */
+const pendingCounts = new WeakMap<object, { dispatch: number }>()
+function pendingOf(ctx: Ctx): { dispatch: number } {
+  let counts = pendingCounts.get(ctx.storage)
+  if (!counts) {
+    counts = { dispatch: 0 }
+    pendingCounts.set(ctx.storage, counts)
+  }
+  return counts
+}
 const DEFAULT_MAX_WORKERS = 4
 const DEFAULT_REPORT_LIMIT = 1_200
 
@@ -100,19 +105,26 @@ const DEFAULT_WATCHDOG_INTERVAL_MINUTES = 5
 const DEFAULT_TRACE_LIMIT = 8
 const MAX_TRACE_LIMIT = 20
 
-type Isolation = "shared" | "worktree"
-
-/** 投机执行：off 不提、不收；observe 只记「本会提前做」，不执行；auto 真的执行。 */
-type SpeculationMode = "off" | "observe" | "auto"
-
-const DEFAULT_MAX_SPECULATIVE = 1
-const DEFAULT_SPECULATIVE_MINUTES = 30
+/**
+ * 已经移除的配置项（项目收窄时去掉的投机执行和按工单隔离工作树）。
+ * 旧配置里还写着也不报错，启动时提醒一句就忽略。
+ */
+const REMOVED_OPTIONS = [
+  "isolation",
+  "speculation",
+  "speculationRules",
+  "maxSpeculative",
+  "speculativeMinutes",
+] as const
 
 interface Config {
-  /** 便宜模型：Router 只做分派和转述 */
-  readonly routerModel?: ModelRef
-  /** 干活用的模型，省略则用宿主默认 */
-  readonly workerModel?: ModelRef
+  /**
+   * Router 用的模型，按顺序：第一个是平时用的，后面的是它失败时换的。省略则用宿主默认。
+   * 配置里写一个字符串或字符串数组都行。
+   */
+  readonly routerModels: readonly ModelChoice[]
+  /** 干活用的模型列表，同上 */
+  readonly workerModels: readonly ModelChoice[]
   /** 同时能跑的 worker 上限 */
   readonly maxWorkers: number
   /** 汇报投递给 Router 时的正文上限，超出部分截断 */
@@ -122,33 +134,28 @@ interface Config {
   readonly host: string
   /** 允许通过事件入口发起工作的发件人（`来源:发件人` 或 `来源:*`）；不配则不限制 */
   readonly allowedSenders?: readonly string[]
-  /** worker 的工作目录：共用工作区，还是每张工单一个独立的工作树 */
-  readonly isolation: Isolation
-  /** Watchdog 用的模型，省略则用宿主默认 */
-  readonly watchdogModel?: ModelRef
+  /** Watchdog 用的模型列表，同上 */
+  readonly watchdogModels: readonly ModelChoice[]
+  /**
+   * 三种角色共用的备用模型，接在各自列表后面。只配它、不配上面三个也行：
+   * 平时用宿主默认模型，默认模型连不上时才换到这里的。
+   */
+  readonly fallbackModels: readonly ModelChoice[]
+  /** 同一模型连续失败几次后换下一个（限流第一次就换） */
+  readonly failoverAttempts: number
+  /** 失败的提供商冷却几分钟，期间新会话和切换都跳过它 */
+  readonly failoverCooldownMinutes: number
   /** 每隔几分钟收集一次信号；0 表示不起 Watchdog（状态监听照常工作） */
   readonly watchdogIntervalMinutes: number
   /** worker 一直在跑却这么久没汇报、没新输入，算卡住 */
   readonly stalledMinutes: number
-  /** 投机执行的开关（配置原值）。实际生效的用 `speculationMode(config)`：没有规则等于 off。 */
-  readonly speculation: SpeculationMode
-  /** 人写的投机规则，自然语言，逐条原样交给 Router。 */
-  readonly speculationRules: readonly string[]
-  /** 同时在跑的投机工单上限，和 maxWorkers 分开算。 */
-  readonly maxSpeculative: number
-  /** 一张投机工单的时间预算（分钟）。 */
-  readonly speculativeMinutes: number
 }
 
-/** 规则只认字符串数组；别的类型按空处理——没有规则就没有投机，配错了就是没开。 */
-function readRules(value: unknown): readonly string[] {
-  if (!Array.isArray(value)) return []
-  return value.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "").map((entry) => entry.trim())
-}
-
-/** 实际生效的投机模式。没有规则就没有投机：observe / auto 下规则为空等同 off。 */
-function speculationMode(config: Config): SpeculationMode {
-  return config.speculationRules.length === 0 ? "off" : config.speculation
+/** 配置里还留着已移除的选项：列出来提醒一句。没有就返回 undefined。 */
+function removedOptionsWarning(options: Readonly<Record<string, unknown>>): string | undefined {
+  const present = REMOVED_OPTIONS.filter((name) => options[name] !== undefined)
+  if (present.length === 0) return undefined
+  return `[superagent] 这些配置项已经移除，会被忽略：${present.join("、")}（投机执行和按工单隔离工作树不再提供）`
 }
 
 /** 只认字符串数组；配错了类型按「没配」处理会悄悄放开限制，所以配错时收紧成空名单。 */
@@ -165,10 +172,30 @@ function positiveInt(value: unknown, fallback: number): number {
   return whole > 0 ? whole : fallback
 }
 
+/** 某个角色的候选：自己的列表接上共用备用，去重。 */
+function candidatesOf(config: Config, role: FailoverRole): ModelChoice[] {
+  const own = role === "worker" ? config.workerModels : role === "router" ? config.routerModels : config.watchdogModels
+  const out: ModelChoice[] = []
+  for (const model of [...own, ...config.fallbackModels]) {
+    if (!out.some((have) => have.providerID === model.providerID && have.id === model.id)) out.push(model)
+  }
+  return out
+}
+
+/**
+ * 新会话用哪个模型。只有这个角色自己配了模型才指定；只配了共用备用的话，平时就该用宿主默认，
+ * 备用只在默认失败时才换上去。指定时挑列表里第一个不在冷却的。
+ */
+function modelFor(config: Config, runtime: { readonly failover?: FailoverHandle }, role: FailoverRole): ModelRef | undefined {
+  const own = role === "worker" ? config.workerModels : role === "router" ? config.routerModels : config.watchdogModels
+  if (own.length === 0) return undefined
+  return runtime.failover?.preferred(role) ?? own[0]
+}
+
 function readConfig(ctx: Ctx): Config {
   return {
-    routerModel: parseModelRef(ctx.options.routerModel),
-    workerModel: parseModelRef(ctx.options.workerModel),
+    routerModels: parseModelList(ctx.options.routerModel),
+    workerModels: parseModelList(ctx.options.workerModel),
     maxWorkers: positiveInt(ctx.options.maxWorkers, DEFAULT_MAX_WORKERS),
     reportLimit: positiveInt(ctx.options.reportLimit, DEFAULT_REPORT_LIMIT),
     // 没显式配置端口就按工作区目录派生：插件是全局装的，每个目录各跑一份 setup，
@@ -181,8 +208,10 @@ function readConfig(ctx: Ctx): Config {
     ...(ctx.options.allowedSenders === undefined || ctx.options.allowedSenders === null
       ? {}
       : { allowedSenders: readAllowedSenders(ctx.options.allowedSenders) ?? [] }),
-    isolation: ctx.options.isolation === "worktree" ? "worktree" : "shared",
-    watchdogModel: parseModelRef(ctx.options.watchdogModel),
+    watchdogModels: parseModelList(ctx.options.watchdogModel),
+    fallbackModels: parseModelList(ctx.options.fallbackModels),
+    failoverAttempts: positiveInt(ctx.options.failoverAttempts, DEFAULT_FAILOVER_ATTEMPTS),
+    failoverCooldownMinutes: positiveInt(ctx.options.failoverCooldownMinutes, DEFAULT_FAILOVER_COOLDOWN_MINUTES),
     // 0 是明确的「关掉」，不能被 positiveInt 当成没配退回默认。
     watchdogIntervalMinutes:
       ctx.options.watchdogIntervalMinutes === 0
@@ -190,12 +219,6 @@ function readConfig(ctx: Ctx): Config {
         : positiveInt(ctx.options.watchdogIntervalMinutes, DEFAULT_WATCHDOG_INTERVAL_MINUTES) ||
           DEFAULT_WATCHDOG_INTERVAL_MINUTES,
     stalledMinutes: positiveInt(ctx.options.stalledMinutes, DEFAULT_THRESHOLDS.stalledMinutes) || DEFAULT_THRESHOLDS.stalledMinutes,
-    // 只认这两个值，别的（拼错、大小写不对）都按 off：开投机必须是明确的决定。
-    speculation: ctx.options.speculation === "observe" || ctx.options.speculation === "auto" ? ctx.options.speculation : "off",
-    speculationRules: readRules(ctx.options.speculationRules),
-    maxSpeculative: positiveInt(ctx.options.maxSpeculative, DEFAULT_MAX_SPECULATIVE) || DEFAULT_MAX_SPECULATIVE,
-    speculativeMinutes:
-      positiveInt(ctx.options.speculativeMinutes, DEFAULT_SPECULATIVE_MINUTES) || DEFAULT_SPECULATIVE_MINUTES,
   }
 }
 
@@ -204,6 +227,10 @@ const thresholdsOf = (config: Config): Thresholds => ({ ...DEFAULT_THRESHOLDS, s
 /** setup 里起起来、工具要读的东西。 */
 interface Runtime {
   readonly activity: ActivityMonitor
+  /** 模型失败自动切换。没配任何模型列表时不起，是 undefined。 */
+  readonly failover?: FailoverHandle
+  /** 调度会话的工具闸。 */
+  readonly guard?: GuardHandle
 }
 
 /**
@@ -220,9 +247,8 @@ const json = (value: unknown): { content: string } => ({
 })
 
 function renderTicket(ticket: Ticket): string {
-  const kind = ticket.speculative ? "  [投机：没人要求]" : ticket.speculationReason ? "  [原为投机，已接手]" : ""
   const lines = [
-    `${ticket.id}  ${ticket.title}  [${ticket.state}]${kind}`,
+    `${ticket.id}  ${ticket.title}  [${ticket.state}]`,
     `  worker: ${ticket.workerSessionID}`,
     `  请求: ${ticket.request.split("\n")[0]?.slice(0, 120) ?? ""}`,
   ]
@@ -230,12 +256,9 @@ function renderTicket(ticket: Ticket): string {
     lines.push(`  最近汇报(${ticket.report.status}): ${ticket.report.message.split("\n")[0]?.slice(0, 200) ?? ""}`)
   }
   if (ticket.origin) lines.push(`  来源: ${ticket.origin.source}｜${ticket.origin.threadKey}`)
-  if (ticket.directory) lines.push(`  工作目录: ${ticket.directory}`)
   if (ticket.inputs?.length) lines.push(`  已投递输入: ${ticket.inputs.length} 条`)
   if (ticket.silentStops) lines.push(`  没汇报就停住: ${ticket.silentStops} 次`)
   if (ticket.deliveryFailure) lines.push(`  有消息没送到: ${ticket.deliveryFailure.error}`)
-  if (ticket.speculationReason) lines.push(`  投机理由: ${ticket.speculationReason}`)
-  if (ticket.dropReason) lines.push(`  丢弃原因: ${ticket.dropReason}`)
   return lines.join("\n")
 }
 
@@ -265,20 +288,17 @@ async function refuseCaller(ctx: Ctx, sessionID: string, tool: string): Promise<
   return undefined
 }
 
-async function registerRouterAgent(ctx: Ctx, config: Config): Promise<void> {
-  // 投机没开（或没有规则）就一个字都不提：提了它就会想用。
-  const system =
-    speculationMode(config) === "off" ? ROUTER_SYSTEM : ROUTER_SYSTEM + routerSpeculationSection(config.speculationRules)
+async function registerRouterAgent(ctx: Ctx): Promise<void> {
   await ctx.agent.transform((editor) => {
     editor.update(ROUTER_AGENT_ID, (agent) => {
       agent.description = "Super-agent 调度者：只派单、只汇报，不自己动手"
       agent.mode = "primary"
-      agent.system = system
+      agent.system = ROUTER_SYSTEM
       // 结构上禁止 Router 动手，而不是靠提示词劝它别动手。
       // 与 DSH 的工具白名单等效：opencode 的 agent 没有工具列表字段，权限是唯一手段。
       // 只读的动作要明确放行：这个 agent 是从零建的，没有内置 agent 那条「全部放行」打底，
       // 规则里没写的动作宿主会逐次弹框问人（见 host/permissions.ts）。
-      agent.permissions = [...DISPATCHER_PERMISSIONS] as never
+      agent.permissions = cloneRules(DISPATCHER_PERMISSIONS) as never
     })
   })
 }
@@ -290,7 +310,7 @@ async function registerWatchdogAgent(ctx: Ctx): Promise<void> {
       agent.mode = "primary"
       agent.system = WATCHDOG_SYSTEM
       // 和 Router 同一份规则：只读放行，动手的四个动作 deny。
-      agent.permissions = WATCHDOG_PERMISSIONS as never
+      agent.permissions = cloneRules(WATCHDOG_PERMISSIONS) as never
     })
   })
 }
@@ -306,6 +326,7 @@ const openHint = (sessionID: string): string => `opencode run -s ${sessionID} --
 async function manageRouter(
   ctx: Ctx,
   config: Config,
+  runtime: Runtime,
   request: { action: "status" | "new" | "adopt"; caller: string; target?: string },
 ): Promise<string> {
   const record = await getRouterRecord(ctx.storage)
@@ -329,7 +350,8 @@ async function manageRouter(
     return "你是 Watchdog，不能新建或更换 Router：那是用户的决定。需要的话用 superagent_escalate 说明情况。"
   }
 
-  const options = config.routerModel ? { model: config.routerModel } : {}
+  const routerModel = modelFor(config, runtime, "router")
+  const options = routerModel ? { model: routerModel } : {}
 
   if (request.action === "new") {
     let next: string
@@ -383,7 +405,7 @@ async function manageRouter(
  *   /super-router here     把当前会话设为 Router
  *   /super-router <会话id> 把指定会话设为 Router
  */
-async function registerCommands(ctx: Ctx, config: Config): Promise<void> {
+async function registerCommands(ctx: Ctx, config: Config, runtime: Runtime): Promise<void> {
   await ctx.command.transform((editor) => {
     editor.add({
       name: "super-router",
@@ -393,10 +415,10 @@ async function registerCommands(ctx: Ctx, config: Config): Promise<void> {
         const word = (typeof invocation.prompt?.text === "string" ? invocation.prompt.text : "").trim().split(/\s+/)[0] ?? ""
         let reply: string
         try {
-          if (word === "" || word === "status") reply = await manageRouter(ctx, config, { action: "status", caller })
-          else if (word === "new") reply = await manageRouter(ctx, config, { action: "new", caller })
-          else if (word === "here") reply = await manageRouter(ctx, config, { action: "adopt", caller })
-          else reply = await manageRouter(ctx, config, { action: "adopt", caller, target: word })
+          if (word === "" || word === "status") reply = await manageRouter(ctx, config, runtime, { action: "status", caller })
+          else if (word === "new") reply = await manageRouter(ctx, config, runtime, { action: "new", caller })
+          else if (word === "here") reply = await manageRouter(ctx, config, runtime, { action: "adopt", caller })
+          else reply = await manageRouter(ctx, config, runtime, { action: "adopt", caller, target: word })
         } catch (error) {
           reply = `操作失败：${error instanceof Error ? error.message : String(error)}`
         }
@@ -439,16 +461,6 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
           },
           title: { type: "string", description: "十个字以内的任务短名，用于列表显示" },
           agent: { type: "string", description: "可选，worker 使用的 agent，默认 build" },
-          speculative: {
-            type: "boolean",
-            description:
-              "可选。投机派单：外部事件不是对你的明确请求、但命中了用户配的投机规则时用，必须同时给 trigger_id 和 reason。" +
-              "用户当面说的请求永远不是投机。投机没开时不要用。",
-          },
-          reason: {
-            type: "string",
-            description: `投机派单的理由：命中了哪条规则、为什么值得提前做，一句话，最多 ${MAX_NOTE_CHARS} 字。`,
-          },
         },
         additionalProperties: false,
       },
@@ -459,8 +471,6 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
           note?: unknown
           title?: unknown
           agent?: unknown
-          speculative?: unknown
-          reason?: unknown
         }
         const parentSessionID = context.sessionID as string
 
@@ -476,27 +486,6 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
           return json(`note 有 ${note.length} 字，上限 ${MAX_NOTE_CHARS}。附注只写归属和用户明确的限制，不写实现方案。`)
         }
 
-        // 投机：只对外部事件成立，而且得有人开了、写了规则。
-        const speculative = args.speculative === true
-        const reason = typeof args.reason === "string" ? args.reason.trim() : ""
-        const mode = speculationMode(config)
-        if (speculative) {
-          if (mode === "off") {
-            return json(
-              "投机执行没有开（speculation 是 off，或者没有配规则），不能用 speculative: true 派单。" +
-                "这条事件值得做就照常派，不值得就一句话说明为什么跳过。",
-            )
-          }
-          if (!triggerID) {
-            return json("speculative: true 必须带 trigger_id：投机只对外部事件成立。用户当面说的请求永远不是投机，照常派单。")
-          }
-          // 理由是观察模式唯一的产出，也是 Router 事后转述「为什么提前做了」的依据，不能空着。
-          if (!reason) return json("speculative: true 要写 reason：一句话说明命中了哪条规则、为什么值得提前做。")
-          if (reason.length > MAX_NOTE_CHARS) {
-            return json(`reason 有 ${reason.length} 字，上限 ${MAX_NOTE_CHARS}。一句话说明命中了哪条规则就够了。`)
-          }
-        }
-
         let origin: TicketOrigin | undefined
         let from: string | undefined
         let eventTitle: string | undefined
@@ -506,12 +495,10 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
           if (!trigger) {
             return json(`没有事件 ${triggerID}：编号不对，或者已经超过保留期。把请求原话放进 request 再派。`)
           }
-          // 同一条事件只派一次（投机的也算）。Router 上下文被压缩后容易忘了自己派过。
-          // 投机丢掉的那一单只挡投机：同一条事件不该再花一次钱去「提前做」；
-          // 但有人明确要做了（tell 被拒后让重新派单），照常派。
+          // 同一条事件只派一次。Router 上下文被压缩后容易忘了自己派过。
+          // 存储里留下的旧 dropped 工单不挡：那是已经移除的功能留下的，不代表有人在做。
           const already = (await listTickets(ctx.storage)).find(
-            (t) =>
-              t.origin?.triggerKey === triggerID && t.state !== "stopped" && !(t.state === "dropped" && !speculative),
+            (t) => t.origin?.triggerKey === triggerID && t.state !== "stopped" && t.state !== "dropped",
           )
           if (already) {
             return json(
@@ -527,40 +514,16 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
         }
         if (!request) return json("缺少 request（外部事件用 trigger_id）。")
 
-        // 观察模式：不建会话、不建工作树、不建工单，只在这条事件的回执上记一笔。
-        if (speculative && mode === "observe") {
-          const marked = await markWouldSpeculate(ctx.storage, triggerID, { at: Date.now(), reason })
-          return json(
-            marked
-              ? "观察模式：已记录，没有执行。这条事件的回执上记下了「本会提前做」和你的理由。不用告诉用户。"
-              : "观察模式：没有执行。这条事件的回执已经不在了（超过保留期），没能记下来。不用告诉用户。",
-          )
-        }
-
         if (await isPaused(ctx.storage)) {
           return json("调度已暂停，先 superagent_pause({paused:false}) 恢复。")
         }
 
-        // 两个名额分开算：投机绝不能挤占人明确要求的任务，普通派单也不受投机数量影响。
-        const live = await openTickets(ctx.storage)
-        if (speculative) {
-          const guesses = live.filter((t) => t.speculative)
-          if (guesses.length + pendingSpeculative >= config.maxSpeculative) {
-            const names = guesses.map((t) => `${t.id}「${t.title}」`).join("、")
-            return json(
-              `投机名额已满（上限 ${config.maxSpeculative}），在跑的：${names || "正在派的那一单"}。` +
-                "这条就不提前做了，不用告诉用户。",
-            )
-          }
-        } else {
-          const running = live.filter((t) => t.state === "open" && !t.speculative)
-          if (running.length + pendingDispatch >= config.maxWorkers) {
-            const names = running.map((t) => `${t.id}「${t.title}」`).join("、")
-            return json(
-              `已达并发上限 ${config.maxWorkers}，占用的任务：${names}。` +
-                `等它们结束，或先 stop_ticket 停掉不重要的。`,
-            )
-          }
+        const running = (await openTickets(ctx.storage)).filter((t) => t.state === "open")
+        if (running.length + pendingOf(ctx).dispatch >= config.maxWorkers) {
+          const names = running.map((t) => `${t.id}「${t.title}」`).join("、")
+          return json(
+            `已达并发上限 ${config.maxWorkers}，占用的任务：${names}。` + `等它们结束，或先 stop_ticket 停掉不重要的。`,
+          )
         }
 
         const title =
@@ -574,26 +537,11 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
 
         // 占位一直留到工单落盘：提前放掉的话，「会话建好了、工单还没存」这段时间里
         // 这一单既不在 open 里也不在占位里，并行的另一次派单会多放一个进来。
-        if (speculative) pendingSpeculative += 1
-        else pendingDispatch += 1
+        const pending = pendingOf(ctx)
+        pending.dispatch += 1
         try {
-          let directory: string | undefined
-          // 投机工单不管 isolation 怎么配都要独立工作树：它的产出必须能整体丢掉。
-          if (speculative || config.isolation === "worktree") {
-            try {
-              directory = await createWorkspace(ctx, ticketID)
-            } catch (error) {
-              // 不退回共用目录：要的是隔离，悄悄不隔离比派不出去更糟。
-              return json(
-                `派单失败：${error instanceof Error ? error.message : String(error)}。` +
-                  (speculative
-                    ? "投机工单必须在独立工作树里做（产出要能整体丢掉），建不出来就不做。不用告诉用户。"
-                    : `当前配置要求每张工单一个独立工作树（isolation: "worktree"），这需要工作区是一个 git 仓库。`),
-              )
-            }
-          }
-
           let workerSessionID: string
+          const workerModel = modelFor(config, runtime, "worker")
           try {
             workerSessionID = await spawnWorker(ctx, {
               title: `${ticketID} ${title}`,
@@ -603,17 +551,11 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
                 request,
                 ...(note ? { note } : {}),
                 ...(origin ? { origin: { source: origin.source, threadKey: origin.threadKey, ...(from ? { from } : {}) } } : {}),
-                ...(directory ? { directory } : {}),
-                ...(speculative ? { speculative: { reason } } : {}),
               }),
               agent,
-              ...(config.workerModel ? { model: config.workerModel } : {}),
-              ...(directory ? { directory } : {}),
-              // 投机 worker 多两条 deny：不能 push、不能用 gh。
-              ...(speculative ? { permissions: SPECULATIVE_PERMISSIONS } : {}),
+              ...(workerModel ? { model: workerModel } : {}),
             })
           } catch (error) {
-            if (directory) await discardWorkspace(ctx, directory)
             return json(`派单失败：${error instanceof Error ? error.message : String(error)}`)
           }
 
@@ -626,14 +568,11 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
             now,
             ...(note ? { note } : {}),
             ...(origin ? { origin } : {}),
-            ...(directory ? { directory } : {}),
-            ...(speculative ? { speculative: true, speculationReason: reason } : {}),
           })
           try {
             await saveTicket(ctx.storage, ticket)
           } catch (error) {
             // 工单存不下来就别留着那个 worker：它会一直跑，而 report 找不到工单。
-            // 工作树不清：worker 可能已经在里面写了东西，留给人看比删掉安全。
             try {
               await ctx.session.interrupt({ sessionID: workerSessionID as never })
             } catch {
@@ -642,21 +581,12 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
             return json(`派单失败（工单无法保存）：${error instanceof Error ? error.message : String(error)}`)
           }
 
-          if (speculative) {
-            return json(
-              `已在后台提前试做 ${ticketID}「${title}」（投机，没人要求），worker 会话 ${workerSessionID}，工作树 ${directory}。` +
-                "没做出值得交付的东西会无声丢掉，你不会收到任何消息；做出来了会以「提前做好了（没人要求）」回报。现在不用告诉用户。" +
-                (ignoredRequest ? "注意：worker 收到的是事件原文，你写的 request 没有采用。" : ""),
-            )
-          }
           return json(
             `已派单 ${ticketID}「${title}」，worker 会话 ${workerSessionID}。它跑完或要拍板时会回报。` +
-              (directory ? `工作目录：${directory}。` : "") +
               (ignoredRequest ? "注意：用了 trigger_id，worker 收到的是事件原文，你写的 request 没有采用；要补背景用 note。" : ""),
           )
         } finally {
-          if (speculative) pendingSpeculative -= 1
-          else pendingDispatch -= 1
+          pending.dispatch -= 1
         }
       },
     })
@@ -695,7 +625,7 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
         const id = String((input as { ticket_id?: unknown }).ticket_id ?? "")
         const ticket = await getTicket(ctx.storage, id)
         if (!ticket) return json(`没有 ${id}。`)
-        return json({ ...ticket, speculative: ticket.speculative === true, needs_person: needsAttention(ticket) })
+        return json({ ...ticket, needs_person: needsAttention(ticket) })
       },
     })
 
@@ -732,16 +662,12 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
           await removeEffect(ctx.storage, effect.id).catch(() => {})
         }
         await saveTicket(ctx.storage, stopTicket(ticket, Date.now()))
-        // 投机工单的产出本来就是可以整体丢掉的，停了就一起删掉；普通工单的工作树留给人看。
-        const discarded = ticket.speculative === true && ticket.directory !== undefined
-        if (discarded) await discardWorkspace(ctx, ticket.directory!)
 
         const reason = typeof args.reason === "string" ? ` 原因：${args.reason}` : ""
-        const extra = discarded ? " 这是投机工单，工作树已一并删掉。" : ""
         return json(
           interrupted
-            ? `已终止 ${id}，worker 当前回合已中断。${reason}${extra}`
-            : `已终止 ${id}。worker 当时没有在跑，没有中断任何执行。${reason}${extra}`,
+            ? `已终止 ${id}，worker 当前回合已中断。${reason}`
+            : `已终止 ${id}。worker 当时没有在跑，没有中断任何执行。${reason}`,
         )
       },
     })
@@ -780,39 +706,22 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
               `等人回答的、已经结束的，要不要动是人的决定——需要的话用 superagent_escalate 说明情况。`,
           )
         }
-        // 丢掉的投机工单不能补话：工作树已经删了，worker 没有东西可以接着做。
-        if (ticket.state === "dropped") {
-          return json(
-            `${id} 是已经丢弃的投机工单（${ticket.dropReason ?? "dropped"}），工作树已经删了，补话没有东西可接着做。` +
-              (ticket.origin ? `要做就重新派单：superagent_delegate({ trigger_id: "${ticket.origin.triggerKey}" })，不标投机。` : "要做就重新派单。"),
-          )
-        }
-        // 只有被人停掉的不能补话：stopped 是人的决定，一句补充不能把它翻回来。
+        // 被人停掉的不能补话：stopped 是人的决定，一句补充不能把它翻回来。
+        // 存储里留下的旧 dropped 工单同样不收。
         if (!acceptsInput(ticket)) {
-          return json(`${id} 是被停掉的（stopped），补话不会让它继续。要接着做就重新派单。`)
+          return json(
+            ticket.state === "dropped"
+              ? `${id} 是旧版本留下的已丢弃工单（dropped），补话不会让它继续。要接着做就重新派单。`
+              : `${id} 是被停掉的（stopped），补话不会让它继续。要接着做就重新派单。`,
+          )
         }
 
         const now = Date.now()
         // 已经结束（done / failed）的工单在原会话里续上：上下文还在，比重新派一单便宜。
         const ended = isTerminal(ticket.state) ? ticket.state : undefined
-        // Router（或别的非 Watchdog 会话）对投机工单补话，说明有人接手了：从此按普通工单对待。
-        // Watchdog 的补话不算——它是程序在催，不是有人要这件事。
-        const adopting = ticket.speculative === true && !fromWatchdog
         // 答复了 question，工单不该继续显示「待人拍板」；否则 health 一直报需要人，重启也不续跑。
-        const resumed = reopenForInput(adopting ? adoptSpeculative(ticket) : ticket, now)
+        const resumed = reopenForInput(ticket, now)
         await saveTicket(ctx.storage, withInput(resumed, { at: now, text: message, from: fromWatchdog ? "watchdog" : "router", urgent: true }))
-        // 权限换回普通 worker 的（去掉 push / gh 的 deny）。放在投消息之前：worker 收到「限制已解除」时最好已经是真的。
-        // 失败不回滚接手：有人要这件事是事实，只是权限没跟上，如实告诉 Router。
-        let permissionNote = ""
-        if (adopting) {
-          try {
-            await restoreWorkerPermissions(ctx, ticket.workerSessionID)
-          } catch (error) {
-            const detail = error instanceof Error ? error.message : String(error)
-            console.error(`[superagent] 接手投机工单 ${id} 后没能恢复 worker 的权限：`, detail)
-            permissionNote = `注意：没能把 worker 的权限恢复成普通 worker 的（${detail}），它可能仍然不能 git push、不能用 gh。`
-          }
-        }
         await enqueue(
           ctx.storage,
           newEffect({
@@ -822,10 +731,6 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
             text:
               // 让 worker 分得清是谁说的：Router 转的是人的意思，Watchdog 说的是程序发现它可能卡住了。
               `[${id}｜${ticket.title}] ${fromWatchdog ? "Watchdog 提醒" : "Router 补充"}：\n` +
-              (adopting
-                ? "（这件事原本没人要求，是你按规则提前做的；现在有人接手了。投机任务那几条限制不再适用：" +
-                  "按普通任务做，需要人拍板可以报 question，汇报会转给 Router。）\n"
-                : "") +
               (ended
                 ? `（这个任务之前已经结束：${ended}。现在有后续，在之前的基础上接着做，做完再用 superagent_report 汇报一次。）\n`
                 : "") +
@@ -838,13 +743,9 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
           }),
         )
         return json(
-          (ended
+          ended
             ? `${id} 之前已经结束（${ended}），现在重新打开，后续已投给原来的 worker 会话。`
-            : `已投递给 ${id} 的 worker。`) +
-            (adopting
-              ? `${id} 原本是投机工单，现在由你接手：之后按普通工单对待（可以提问，汇报会转给你）。` +
-                (permissionNote || "push / gh 的限制已解除。")
-              : ""),
+            : `已投递给 ${id} 的 worker。`,
         )
       },
     })
@@ -880,36 +781,48 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
         const effects = await listEffects(ctx.storage)
         const dead = effects.filter(isDead)
         const signals = await currentSignals(ctx, { activity: runtime.activity, thresholds: thresholdsOf(config) }, Date.now())
-        const guesses = open.filter((t) => t.speculative)
         return json({
           paused: await isPaused(ctx.storage),
           max_workers: config.maxWorkers,
-          // 和 max_workers 对得上：投机工单有自己的名额，不算在这里。
-          running: open.filter((t) => t.state === "open" && !t.speculative).length,
+          running: open.filter((t) => t.state === "open").length,
           open_tickets: open.length,
           // 从全部工单里找，不只是没结束的：已完成但汇报没送到的也要人看。
           needs_person: tickets.filter(needsAttention).map((t) => `${t.id}「${t.title}」`),
           queue: stats(effects),
           dead_effects: dead.map((e) => ({ id: e.id, attempts: e.attempts, lastError: e.lastError })),
+          failover: runtime.failover
+            ? {
+                active: runtime.failover.active(),
+                candidates: {
+                  router: candidatesOf(config, "router").map(formatModel),
+                  worker: candidatesOf(config, "worker").map(formatModel),
+                  watchdog: candidatesOf(config, "watchdog").map(formatModel),
+                },
+                cooling: Object.fromEntries(
+                  Object.entries(runtime.failover.cooling()).map(([provider, until]) => [provider, new Date(until).toISOString()]),
+                ),
+                recent: runtime.failover.history().slice(-5).map((event) => ({
+                  at: new Date(event.at).toISOString(),
+                  who: event.ticketID ?? event.role,
+                  from: event.from,
+                  to: event.to ?? null,
+                  outcome: event.outcome,
+                  error: event.error,
+                })),
+              }
+            : { active: false, reason: "没配 routerModel / workerModel / watchdogModel / fallbackModels，模型失败时不会自动切换" },
+          dispatcher_guard: runtime.guard?.tools() ?? [],
           watchdog: {
             enabled: config.watchdogIntervalMinutes > 0,
             interval_minutes: config.watchdogIntervalMinutes,
             session: (await getWatchdogRecord(ctx.storage)).sessionID ?? null,
-            // 状态监听没在听的话，「卡住」「重试」两种信号都不会出现，信号列表空着不代表没事。
+            // 状态监听没在听、或者听着却一条事件都没收到过的话，「卡住」「重试」两种信号都不会出现，
+            // 信号列表空着不代表没事。两个都要看：订阅建起来了不等于宿主真的在发我们听的事件。
             status_listener: runtime.activity.listening(),
+            status_events_seen: runtime.activity.seen(),
             signals: signals.map(
               (signal) => `${signal.ticketID ?? "调度"} ${signal.kind}：${signal.detail}（已持续 ${formatDuration(signal.forMs)}）`,
             ),
-          },
-          speculation: {
-            // 配的是什么、实际生效的是什么：配了 auto 却没写规则，等于没开。
-            mode: config.speculation,
-            effective: speculationMode(config),
-            rules: config.speculationRules.length,
-            running: guesses.length,
-            max: config.maxSpeculative,
-            budget_minutes: config.speculativeMinutes,
-            tickets: guesses.map((t) => `${t.id}「${t.title}」`),
           },
         })
       },
@@ -955,7 +868,7 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
         if (args.action !== "status" && args.action !== "new" && args.action !== "adopt") {
           return json("action 必须是 status / new / adopt。")
         }
-        return json(await manageRouter(ctx, config, { action: args.action, caller, ...(target ? { target } : {}) }))
+        return json(await manageRouter(ctx, config, runtime, { action: args.action, caller, ...(target ? { target } : {}) }))
       },
     })
 
@@ -998,7 +911,12 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
         const activity = runtime.activity.get(ticket.workerSessionID)
         const status = activity
           ? `${activity.status}，已持续 ${formatDuration(Date.now() - activity.since)}`
-          : "未知（插件启动后没收到过它的状态变化）" + (runtime.activity.listening() ? "" : "；状态监听没在工作")
+          : "未知（插件启动后没收到过它的状态变化）" +
+            (!runtime.activity.listening()
+              ? "；状态监听没在工作"
+              : runtime.activity.seen() === 0
+                ? "；状态监听建起来了，但至今没收到过任何会话执行事件"
+                : "")
         const recent = list.slice(-limit)
         const lines = recent.map((message, index) => {
           const line = summarizeMessage(message)
@@ -1043,12 +961,6 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
 
         const ticket = await getTicket(ctx.storage, id)
         if (!ticket) return json(`没有 ${id}。`)
-        if (ticket.speculative && !isTerminal(ticket.state)) {
-          return json(
-            `${id} 是投机工单（没人要求，按规则提前在做），不上报：那等于为没人要求的工作去打扰人。` +
-              "它卡住了也不用管，超过时间预算会被自动丢掉；明显在空转烧 token 可以 superagent_stop_ticket。",
-          )
-        }
         const now = Date.now()
         const verdict = escalateByWatchdog(ticket, now, reason)
         if (verdict.kind === "ignore") return json(`${id} 已经结束（${ticket.state}），不用上报。`)
@@ -1079,13 +991,12 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
     editor.add({
       name: "report",
       description:
-        "worker 向 Router 汇报。status 取 progress / question / done / failed / dropped。question、done、failed 会立刻叫醒 Router。" +
-        "dropped 只给投机任务用：没有值得交付的东西，无声丢掉；投机任务不能报 question。",
+        "worker 向 Router 汇报。status 取 progress / question / done / failed。question、done、failed 会立刻叫醒 Router。",
       options: { namespace: "superagent" },
       input: {
         type: "object",
         properties: {
-          status: { type: "string", enum: ["progress", "question", "done", "failed", "dropped"] },
+          status: { type: "string", enum: ["progress", "question", "done", "failed"] },
           message: { type: "string", description: "说清结果、产出位置、怎么验证的；提问时把选项列出来" },
         },
         required: ["status", "message"],
@@ -1095,8 +1006,8 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
         const args = input as { status?: unknown; message?: unknown }
         const status = args.status as ReportStatus
         const message = typeof args.message === "string" ? args.message : ""
-        if (!["progress", "question", "done", "failed", "dropped"].includes(status)) {
-          return json("status 必须是 progress / question / done / failed / dropped。")
+        if (!["progress", "question", "done", "failed"].includes(status)) {
+          return json("status 必须是 progress / question / done / failed。")
         }
         if (!message.trim()) return json("message 不能为空。")
 
@@ -1108,7 +1019,7 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
         const key = reportKey(status, message)
         const duplicate = isDuplicateDelivery(ticket, key, status)
 
-        // 不收的汇报（工单已经结束、投机任务提问、普通任务报 dropped）：不记录，也不转给 Router。
+        // 不收的汇报（工单已经结束）：不记录，也不转给 Router。
         // 只挡 applyReport 不够——它原样返回工单，但下面的入队照常发生，Router 还是会被叫醒。
         // 重试造成的原样重复不算在内，它走下面「内容与上次相同」那条，本来就不投。
         const route = routeReport(ticket, status)
@@ -1116,22 +1027,11 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
 
         const next = withDelivery(applyReport(ticket, { status, message, at: now }), key)
 
-        // 投机工单没做出东西：工单进 dropped、删工作树，完全无声——不叫醒 Router，也不投 notice。
-        if (!duplicate && route.kind === "drop") {
-          await settleDropped(ctx, next)
-          return json(`已记录（${status}）。这是投机任务，工单已丢弃，工作树已删掉，没有转给任何人。停下即可，不用再做什么。`)
-        }
-
         await saveTicket(ctx.storage, next)
 
         // 重试会重复调用 report，同一个内容不再吵 Router 一次。
         if (duplicate) {
           return json(`已记录（${status}），内容与上次相同，未重复投递。`)
-        }
-
-        // 投机任务的进展只记录：没人在等它，不值得往 Router 那里塞东西。
-        if (route.kind === "silent") {
-          return json(`已记录（${status}）。这是投机任务，进展不转给 Router；做出结果报 done，没有就报 dropped。`)
         }
 
         // Inline & Spill：Router 只拿摘要，全文留在工单里。
@@ -1178,23 +1078,66 @@ const toEffectView = (effect: Effect): EffectView => ({
 
 export default Plugin.define({
   id: "superagent",
-  async setup(ctx) {
+  async setup(host) {
+    // 宿主的存储是整个插件一份，而 setup 是每个工作区跑一遍：先换成只看得见本工作区的存储，
+    // 下面所有代码拿到的都是它（见 host/scope.ts）。
+    const ctx = scopedContext(host)
     const config = readConfig(ctx)
+    const removed = removedOptionsWarning(ctx.options)
+    if (removed) console.warn(removed)
+
+    // 隔离之前写下的记录混在一起：把属于这个工作区的认领过来，只做一次。
+    // 必须在建 Router、起队列、做恢复之前，否则它们看不到还在跑的旧工单。
+    try {
+      const claimed = await claimLegacyRecords(ctx, host.storage as never)
+      if (claimed.tickets > 0 || claimed.effects > 0) {
+        console.log(`[superagent] 认领了隔离之前的记录：${claimed.tickets} 张工单，${claimed.effects} 条排队消息`)
+      }
+    } catch (error) {
+      console.error("[superagent] 认领旧记录时出错（本工作区从空的存储开始）：", error)
+    }
 
     // 状态监听最先起：它不依赖别的，工具（worker_trace、health）要读它的表。订阅失败只记日志。
     const activity = startActivity(ctx)
 
-    await registerRouterAgent(ctx, config)
+    // 模型失败自动切换：只在配了模型列表时起。钩子挂不上只记日志，health 里看得到。
+    let failover: FailoverHandle | undefined
+    if ((["router", "worker", "watchdog"] as const).some((role) => candidatesOf(config, role).length > 0)) {
+      failover = await startFailover(ctx, {
+        router: candidatesOf(config, "router"),
+        worker: candidatesOf(config, "worker"),
+        watchdog: candidatesOf(config, "watchdog"),
+        policy: { afterAttempts: config.failoverAttempts, cooldownMs: config.failoverCooldownMinutes * 60_000 },
+      })
+    }
+
+    // 调度会话（Router / Watchdog）调动手的工具时直接拒绝：权限规则会被用户全局配置盖掉，这是兜底。
+    let guard: GuardHandle | undefined
+    try {
+      guard = await installDispatcherGuard(ctx, async ({ sessionID, agent }) => {
+        if (agent === ROUTER_AGENT_ID || agent === WATCHDOG_AGENT_ID) return true
+        if (!sessionID) return false
+        const router = await getRouterRecord(ctx.storage)
+        if (router && (router.current === sessionID || router.retired.includes(sessionID))) return true
+        return isWatchdogSession(ctx.storage, sessionID)
+      })
+    } catch (error) {
+      console.error("[superagent] 给调度会话装工具闸失败（只剩权限规则在拦）：", error)
+    }
+
+    const runtime: Runtime = { activity, ...(failover ? { failover } : {}), ...(guard ? { guard } : {}) }
+
+    await registerRouterAgent(ctx)
     // Watchdog 的 agent 挂不上不该连累工具：会话照样能建，只是没有它的提示词和 agent 级的 deny。
     try {
       await registerWatchdogAgent(ctx)
     } catch (error) {
       console.error("[superagent] 注册 Watchdog agent 失败：", error)
     }
-    await registerTools(ctx, config, { activity })
+    await registerTools(ctx, config, runtime)
     // 斜杠命令是另一条注册路径，挂不上不该连累工具。
     try {
-      await registerCommands(ctx, config)
+      await registerCommands(ctx, config, runtime)
     } catch (error) {
       console.error("[superagent] 注册 /super-router 命令失败（工具 superagent_router 仍可用）：", error)
     }
@@ -1202,7 +1145,7 @@ export default Plugin.define({
     // 固定 id 的 Router 会话：有就复用，没有就建。
     let routerSessionID: string | undefined
     try {
-      routerSessionID = await ensureRouter(ctx, { model: config.routerModel })
+      routerSessionID = await ensureRouter(ctx, { model: modelFor(config, runtime, "router") })
     } catch (error) {
       console.error(`[superagent] 无法创建 ${ROUTER_TITLE} 会话：`, error)
     }
@@ -1212,10 +1155,8 @@ export default Plugin.define({
 
     try {
       const recovered = await recoverTickets(ctx, (effect) => enqueue(ctx.storage, effect))
-      if (recovered.resumed > 0 || recovered.failed > 0 || recovered.dropped > 0) {
-        console.log(
-          `[superagent] 恢复：${recovered.resumed} 个续跑，${recovered.failed} 个标记失败，${recovered.dropped} 个投机工单丢弃`,
-        )
+      if (recovered.resumed > 0 || recovered.failed > 0) {
+        console.log(`[superagent] 恢复：${recovered.resumed} 个续跑，${recovered.failed} 个标记失败`)
       }
     } catch (error) {
       console.error("[superagent] 恢复中断的工单时出错：", error)
@@ -1225,21 +1166,19 @@ export default Plugin.define({
     // 钩子处理过的空闲要告诉状态监听，免得同一次空闲又被当成「停住了」上报一遍。
     let stopWatching: (() => Promise<void>) | undefined
     try {
-      stopWatching = await watchWorkers(ctx, activity)
+      stopWatching = await watchWorkers(ctx)
     } catch (error) {
       console.error("[superagent] 挂不上空闲钩子，worker 没汇报就停住时不会有人知道：", error)
     }
 
     // Watchdog：定时收集信号，有新的才叫醒模型。间隔为 0 时不起。
-    // 投机真的在执行（auto）时顺带查时间预算；间隔为 0 时它自己起一个只查预算的定时器。
     let watchdog: WatchdogHandle | undefined
     try {
       watchdog = startWatchdog(ctx, {
         intervalMinutes: config.watchdogIntervalMinutes,
         activity,
         thresholds: thresholdsOf(config),
-        ...(config.watchdogModel ? { model: config.watchdogModel } : {}),
-        ...(speculationMode(config) === "auto" ? { speculativeMinutes: config.speculativeMinutes } : {}),
+        model: () => modelFor(config, runtime, "watchdog"),
       })
     } catch (error) {
       console.error("[superagent] Watchdog 定时器没起来：", error)
@@ -1266,7 +1205,6 @@ export default Plugin.define({
                 state: t.state,
                 updatedAt: t.updatedAt,
                 needsPerson: needsAttention(t),
-                speculative: t.speculative === true,
               })),
               queue: { pending: queue.pending, dead: queue.dead },
               receipts: receipts.slice(0, 30).map((r) => ({
@@ -1275,7 +1213,6 @@ export default Plugin.define({
                 source: r.source,
                 accepted: r.accepted,
                 reason: r.reason,
-                wouldSpeculate: r.wouldSpeculate ?? null,
               })),
             }
           },
@@ -1317,13 +1254,9 @@ export default Plugin.define({
             if (!parsed.ok) return { status: "rejected", reason: parsed.error }
             // Router 可能在运行中被换掉：每次都取现在的，启动时那个只是兜底。
             const target = (await getRouterRecord(ctx.storage))?.current ?? router
-            const result = await intake(
-              ctx,
-              parsed.trigger,
-              target,
-              { ...(config.allowedSenders ? { allowedSenders: config.allowedSenders } : {}) },
-              { speculation: speculationMode(config) !== "off" },
-            )
+            const result = await intake(ctx, parsed.trigger, target, {
+              ...(config.allowedSenders ? { allowedSenders: config.allowedSenders } : {}),
+            })
             return { status: result.status, reason: result.reason }
           },
         })
@@ -1336,6 +1269,7 @@ export default Plugin.define({
 
     return async () => {
       watchdog?.stop()
+      await failover?.stop().catch(() => {})
       await activity.stop().catch(() => {})
       await stopWatching?.().catch(() => {})
       stopQueue()

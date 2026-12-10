@@ -44,7 +44,7 @@
       占位后来改为保持到工单落盘之后才释放（原来在落盘前就释放，有一个小窗口）。
 - [x] **投递 id 不撞**。id 加了进程内序号；以前是「前缀-工单-毫秒」，同一毫秒对同一工单入队两条会互相覆盖并丢一条。
 - [x] **core 单元测试**。54 个用例覆盖状态迁移、终态规则、去重、退避、到期选择、截断、复活、attention 与 reopen。
-      现在全仓共 432 个用例（11 个测试文件）：除了 core 的纯函数，还有用假宿主把插件 `setup` 真跑起来的工具层用例（`tests/tools.test.ts`）。
+      现在全仓共 430 个用例（14 个测试文件）：除了 core 的纯函数，还有用假宿主把插件 `setup` 真跑起来的工具层用例（`tests/tools.test.ts`）。
 
 ## 已验证端到端
 
@@ -57,6 +57,14 @@
 ## 必须先做完的
 - [ ] **队列在真实运行中的表现**。端到端跑过一次成功投递，但退避、重入、暂停这些路径没在运行时走过。
 - [ ] **验证 `create({model})` 是否真给 worker 钉住模型**。`Session.Info` 不回传 model，只能看实际调用。
+- [x] **在真实宿主上验证模型失败自动切换**（2026-12-10）。测试工作区里配了一个指向关闭端口的提供商当 worker 首选、
+      另一家能用的提供商当备用：worker 第一次 `ECONNREFUSED`，宿主退避 2 秒再失败一次，钩子 `switchModel`，
+      下一次尝试就在新模型上跑通，写完文件、汇报 done，Router 收到；坏的那家进了 10 分钟冷却。
+      顺带查出宿主的 `attempt` 是「接下来第几次尝试」（第一次失败后就是 2），原先按失败次数算，第一次失败就换了，已改。
+- [x] **在真实宿主上验证调度会话工具闸**（2026-12-10）。只挂 `super-router` agent、没有会话规则的会话被要求开 general 子代理：
+      subagent 调用被拒，模型看到「拒绝执行 subagent：…」，没有子会话、没有文件。
+      第一次验时返回的是 `{content}`，subagent 声明了输出结构，宿主只报「Tool did not return its declared output」，改成抛错后原因能传到模型。
+      已知缺口：工具包装如果是整个服务一份（而不是每个工作区一份），只有第一个工作区的「按会话认」生效，按 agent 认不受影响。
 
 ## 让它更像 super agent
 
@@ -98,9 +106,6 @@
 - [ ] **`tell` 用 `steer` 的投递时机未在真实宿主验证**。「当前这一步结束就到」来自宿主类型注释。
 - [ ] **`allowedSenders` 依赖适配器如实填写 `from`**。`from` 是调用方自己填的，HTTP 入口没有鉴权；
       名单挡得住「没配进来的适配器」，挡不住一个会冒名的调用方。接 GitHub/IM 时要在适配器里做签名校验。
-- [ ] **`isolation: "worktree"` 未在真实宿主验证**。`ctx.worktree.create` 与 `session.create({ location })`
-      只对过类型定义（调用处还用了类型断言），没真跑过，所以没设为默认。
-      工作树完成后**不自动清理**，分支合并回主工作区要人来做。
 - [ ] **续跑不检查并发上限**。对 `done`/`failed` 的工单 `tell` 会直接重开，可能让在跑的超过 `maxWorkers`。
 - [ ] **面板只在 package 源下加载**。目录加载（`plugins: ["./"]`）时宿主不读 `./gui-experimental`，
       面板不出现；装成 tarball 才行，代价是改代码要重新打包。已写进 README。
@@ -121,6 +126,34 @@
       修法：`ensureRouter` 每次启动比一下项目 id，不一致就 `session.move` 回当前目录（假宿主测试覆盖）。
       **没验证的是**：对同一个目录 `move` 会不会让宿主重新归档项目 id。不会的话日志会提示，
       退路不用删会话了：`/super-router new` 新建一个（归在当前项目下，列表里看得到），旧的停用但保留。
+- [x] **存储按工作区隔开**（2026-12-09，真实宿主实测第一步就撞出来的，修复未在真实宿主验证）。
+      宿主的 `ctx.storage` 是整个插件一份、不分工作区；而端口和 Router 的派生 id 是按目录算的，存储是漏掉的那块。
+      现象：加载一个测试目录，本仓库的 Router 会话 `ses_superagent_router_9d59c7e618af` 被 `session.move` 搬了过去；
+      两个工作区的 `/api/board` 返回同一批工单。原因是 `state/router`、`ticket/`、`effect/` 等键不分工作区，
+      加上「Router 指针」和「归回当前项目」两个功能叠在一起。修法：`src/host/scope.ts` 给所有键加目录前缀，旧记录按 worker 会话所在目录认领。
+      顺带修了三处同源的问题：模块级状态（队列的提前触发、派单占位）改为按工作区记；存储扫描原来只读第一页；
+      交给宿主的权限规则数组先拷贝（宿主会就地追加全局规则，模块常量在各工作区间共用，Watchdog 的规则表被追加成了四份）。
+- [ ] **Router 的 `subagent` 禁令可能被全局配置盖掉**（实测读到的规则表，未用模型验证）。宿主把全局配置里的规则追加在 agent 规则后面，
+      `super-router` 的规则表里 `subagent * deny` 之后跟着 `subagent reviewer/explore/general allow`；按「后面的盖前面的」，
+      Router 可能可以开 `general` 子代理替它动手。会话自己的规则里 deny 排在最后，但宿主怎么合并 agent 规则和会话规则没测过。
+      要用 `ctx.permission.assert` 在真实宿主上探一次才能下结论。
+- [x] **真实宿主实测，第二轮**（2026-12-09，宿主 2.5.1，默认模型 deepseek-v4.1-flash，19 次 `run`，测到一半触发停止条件）。
+      **实测可用**：加载（端口、两个 agent、`/super-router` 命令注册、Router 在会话列表里）；基本流程（开口到转述约 34 秒，
+      `request` 与用户原话逐字一致，Router 没自己动手）；`tell` 的 `steer`（worker 两步之间就收到）；question → attention → tell → done；
+      `stop_ticket` 且迟到汇报不叫醒 Router；已结束工单续跑；没汇报就停（催一次、再犯上报，仅共用工作区模式）；并发上限；
+      Router 归回当前项目（重启后被搬走的 Router 自己回来了，并出现在会话列表里）；工作区之间面板互相独立；Router 会话读文件不弹框。
+      **实测不可用，已修（修复未再实测）**：异常停住与 Watchdog 的卡住/重试信号——宿主一条 `session.status` 都不发，
+      状态监听改听 `session.execution.*`；会话上的 `browser * allow` / `skill * allow` 盖掉了全局配置里的禁令和技能名单（Router 工具从 38 个变 81 个），已去掉；
+      旧的 Router 指针没删，一个工作树里提交着旧配置、宿主在那里跑起旧版本插件，又把别的项目的 Router 搬走了一次，现在每次启动都删。
+      **未测**：事件入口、Router 新建/更换、投机执行（后来移除了）、死信、暂停/恢复、三个网页、Watchdog 会话本身、重启恢复。
+- [ ] **只用 `super-router` agent、不带会话规则的会话能开子代理动手**（实测）。宿主把全局配置里的规则追加在 agent 规则后面，
+      全局的 `subagent general/explore/reviewer allow` 盖掉了 agent 上的 `subagent * deny`。Router 会话本身是安全的（会话规则排在更后面，实测它没有子代理工具），
+      但在界面里把任意会话的 agent 切成 `super-router`、或 `opencode run --agent super-router` 新开的会话不受约束。目前没有办法在 agent 这一层压过全局规则。
+- [ ] **每次派单都被 paste-to-file 插件转成文件**（实测）。派单说明固定九百多字，超过该插件的 600 字上限，
+      于是每单都在工作区根目录写一个 `pastes/<时间戳>.txt`，worker 多读一步，还弄脏 git 状态。不是本插件的代码；
+      要么把派单说明压到 600 字以内，要么让那个插件放过程序投递的消息。
+- [ ] **面板的工单详情不显示 `note` / `origin` / `deliveryFailure`**（实测），`/api/ticket` 的投影里没有这几项。
+- [ ] **Router 会编原因**（实测一次）：上报「没汇报就停」时它断言「worker 串了上一单的要求」，实际原因它看不到。提示词里可以加一句「不知道原因就说不知道」。
 - [x] **调度会话读文件不再逐次问人**（2026-12-09，实际遇到后修的）。Router 的规则表原先只有四条 deny，
       没匹配上的动作宿主一律弹框；让它总结一段粘贴文本连弹了四次 glob。现在只读动作明确放行，Router 与 Watchdog
       共用 `src/host/permissions.ts`；旧 Router 会话启动时补规则并保留会话上已有的。
@@ -146,16 +179,6 @@
       - **提示词仍写死在代码里**，Watchdog 不能在线改提示词（Router 的也一样，见「提示词在线可改」）。
       另外：状态表只在内存里，重启后到下一次状态变化之前所有会话都是「未知」，那段时间不会有 `stalled`/`retrying`；
       存的 Watchdog 会话 `session.get` 失败就重建，宿主瞬时出错时可能多建一个。
-- [ ] **投机执行未在真实宿主验证**（2026-12-09 加的，假宿主测试覆盖）。照实记下局限：
-      - 它的安全性靠两样东西兜底：工作树隔离（`ctx.worktree.create/remove`）和权限规则（`git push*`/`gh *` deny 排在放行后面，
-        「后面的盖前面的」）。**两者都没实测**。`git push*` 是整值通配，盖不住 `git -C dir push` 这类换写法，只能靠提示词。
-        被接手后用 `session.update` 恢复权限，这个接口对已有会话是否即时生效也没验证。
-      - 目前事件只能靠手动往 `/trigger` 投，没有 IM/GitHub 适配器，实际可供投机的信号很少。
-      - Router 模型是否会按规则克制地使用它（不把明确请求标成投机、拿不准就不做），没有观察过。先开 `observe` 看回执。
-      - 时间预算跟着 Watchdog 的 tick 查，最多晚一个间隔；`watchdogIntervalMinutes: 0` 时是每分钟一次。
-      - 投机 worker 是无人值守的，弹出来的权限框没人点。它的会话规则 = 普通 worker 那份 + 两条 deny，
-        常用动作会不会弹框取决于普通 worker 那份和所用 agent（默认 `build`，Router 可以指定别的）的规则；测试里按
-        「`build` 打底 + 会话规则」核对过常用动作都是放行，真实宿主上没核对。
 - [ ] **worker 不能用 subagent**。不用 `parentID` 后它不再是子代理，但也没验证过它能开子代理。
 - [ ] **report 被 paste-to-file 插件转成附件**。正文超过该插件的 `maxChars`（本机 600）时，
       Router 收到的是附件提示 + 需要自己 `read` 一次。不是我们的 bug，但 `reportLimit` 默认 1200
@@ -216,15 +239,14 @@
       （被 stop 后可重派）；工单记下 `origin`（source / threadKey / triggerKey）。
       **后续事件仍然经过 Router**，还不是直通。
 - [ ] **Eval / Decision 层**：算不算活、谁有权派。现在的 Ticket 是单层，没有这一层。
-- [x] **投机执行**（2026-12-09，假宿主测试覆盖，**未在真实宿主验证**，默认关）。论文 3.4 节「提前行动」：
-      人在 `speculationRules` 里写自然语言规则；Router 看到不是明确请求、但命中规则的外部事件，用
-      `superagent_delegate({ trigger_id, speculative: true, reason })` 派单。`speculation` 三档：`off`（不提、拒收）、
-      `observe`（不执行，只在事件回执上记「本会提前做」和理由）、`auto`（执行）。没有规则等同 `off`。
-      投机工单强制独立工作树、独立名额 `maxSpeculative`（默认 1，不占 `maxWorkers`）、worker 权限多两条 deny
-      （`git push*`、`gh *`，排在放行后面）。新增汇报状态/终态 `dropped`：`progress` 只记录，`question` 不收，
-      `failed`/`dropped` 无声丢弃并删工作树，只有 `done` 叫醒 Router（「提前做好了（没人要求）」）。
-      没汇报就停两次、异常停住、超过 `speculativeMinutes`（默认 30）、重启，都直接 `dropped` + 删工作树，不上报；
-      不产生 Watchdog 信号。Router `tell` 一张投机工单即接手：去掉标记、`session.update` 恢复普通 worker 权限。
+## 已移除（项目收窄）
+
+2026-12-10 决定把项目收窄到核心（Router/Worker、工单、可靠投递、事件入口、Watchdog），下面两项连代码带测试一起删掉，不是修。
+
+- **按工单隔离工作树（`isolation: "worktree"`）**：宿主 2.5.1 实测按目录各跑一份插件实例，工作树里的 worker 汇报到一个没有这张工单的实例，工单一直 `open`；论文要的隔离是上下文隔离（每张工单一个独立会话），不是文件系统隔离，共用工作区已经够用。
+- **投机执行（`speculation` / `speculationRules` / `maxSpeculative` / `speculativeMinutes`，派单参数 `speculative` / `reason`，汇报状态 `dropped`）**：它强制用工作树，所以和上一项一起在真实宿主上不可用；论文里提前行动是可选项，没有它核心流程照样完整。
+
+旧配置里还写着这些选项只在启动时提醒一句、然后忽略；存储里旧工单的 `speculative` / `speculationReason` / `directory` 字段被忽略，`dropped` 按终态对待。
 
 ## 多平台（明确不做，但记下结论）
 

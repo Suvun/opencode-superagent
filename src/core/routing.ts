@@ -59,9 +59,7 @@ export function handoffNote(input: { readonly previous?: string; readonly ticket
       ? `最近汇报（${ticket.report.status}）：${ticket.report.message.split("\n")[0]?.slice(0, 120) ?? ""}`
       : "还没有汇报"
     const flag = needsAttention(ticket) ? "，需要人看" : ""
-    // 投机工单要标出来：新 Router 没有前任的记忆，不标的话会把它当成用户交代的事。
-    const speculative = ticket.speculative ? "（投机：没人要求，按规则提前在做；没结果会自己无声丢掉）" : ""
-    return `- ${ticket.id}「${ticket.title}」[${ticket.state}${flag}]${speculative} ${last}`
+    return `- ${ticket.id}「${ticket.title}」[${ticket.state}${flag}] ${last}`
   })
   return [
     "[交接] 你现在是这个工作区的 Router。" +

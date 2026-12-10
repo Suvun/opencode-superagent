@@ -23,12 +23,6 @@ export interface IntakeResult {
   readonly reason: string
 }
 
-/** 投给 Router 的正文怎么写：和准入无关，所以不放进 `IntakePolicy`。 */
-export interface IntakeFormat {
-  /** 投机执行开着：事件正文结尾多一句怎么用 speculative 派单。 */
-  readonly speculation?: boolean
-}
-
 /** 同一进程内正在处理的事件键，用来挡并发重复投递。 */
 const inFlight = new Set<string>()
 
@@ -57,7 +51,6 @@ export async function intake(
   trigger: Trigger,
   routerSessionID: string,
   policy: IntakePolicy = {},
-  format: IntakeFormat = {},
 ): Promise<IntakeResult> {
   const key = triggerKey(trigger)
 
@@ -68,7 +61,7 @@ export async function intake(
   inFlight.add(key)
 
   try {
-    return await accept(ctx, trigger, routerSessionID, key, policy, format)
+    return await accept(ctx, trigger, routerSessionID, key, policy)
   } finally {
     inFlight.delete(key)
   }
@@ -80,7 +73,6 @@ async function accept(
   routerSessionID: string,
   key: string,
   policy: IntakePolicy,
-  format: IntakeFormat,
 ): Promise<IntakeResult> {
   // 1. 同一条事件已经处理过：什么都不写，但照样顺手清理过期回执。
   if (await hasReceipt(ctx.storage, key)) {
@@ -125,7 +117,7 @@ async function accept(
         id: `trigger-${key}-${trigger.at}`,
         kind: "wake",
         sessionID: routerSessionID,
-        text: formatTrigger(trigger, { key, tickets: related, ...(format.speculation ? { speculation: true } : {}) }),
+        text: formatTrigger(trigger, { key, tickets: related }),
         now: Date.now(),
       }),
     )
