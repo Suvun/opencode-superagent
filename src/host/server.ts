@@ -29,12 +29,50 @@ export interface BoardData {
   readonly receipts: readonly BoardReceipt[]
 }
 
+/** 投给某个会话的一条排队消息（含死信），详情页用来解释「为什么没送到」。 */
+export interface EffectView {
+  readonly id: string
+  readonly kind: string
+  /** 这条消息属于哪个工单；没有归属时为 null。 */
+  readonly ticketID: string | null
+  readonly attempts: number
+  readonly nextAt: number
+  readonly createdAt: number
+  readonly lastError: string | null
+  readonly text: string
+  /** 已经放弃投递（达到重试上限） */
+  readonly dead: boolean
+}
+
+/** 工单详情。汇报正文是完整的，不受 `reportLimit` 截断影响。 */
+export interface TicketDetail {
+  readonly id: string
+  readonly title: string
+  readonly state: string
+  readonly request: string
+  readonly workerSessionID: string
+  readonly createdAt: number
+  readonly updatedAt: number
+  readonly report: { readonly status: string; readonly message: string; readonly at: number } | null
+  readonly inputs: ReadonlyArray<{
+    readonly at: number
+    readonly from: string
+    readonly urgent: boolean
+    readonly text: string
+  }>
+  readonly effects: readonly EffectView[]
+}
+
 export interface ServerOptions {
   readonly port: number
   /** 默认 127.0.0.1，绝不默认 0.0.0.0 */
   readonly host?: string
   readonly board: () => Promise<BoardData>
   readonly onTrigger: (payload: unknown) => Promise<{ status: string; reason: string }>
+  /** 单个工单的详情；不存在返回 null（路由据此回 404）。 */
+  readonly ticket: (id: string) => Promise<TicketDetail | null>
+  /** 所有已放弃投递的消息，新的在前。 */
+  readonly deadLetters: () => Promise<readonly EffectView[]>
 }
 
 export interface StartedServer {
@@ -213,6 +251,43 @@ async function handleRequest(
     return
   }
 
+  // 详情页与死信页和首页共用同一份内联页，由前端按 pathname 选视图。
+  if (method === "GET" && (url.pathname === "/dead" || /^\/ticket\/[^/]+$/.test(url.pathname))) {
+    sendHtml(res, PANEL_HTML)
+    return
+  }
+
+  if (method === "GET" && url.pathname === "/api/dead") {
+    try {
+      sendJson(res, 200, { dead: await options.deadLetters() })
+    } catch (error) {
+      sendJson(res, 500, { error: describeError(error) })
+    }
+    return
+  }
+
+  const detailMatch = /^\/api\/ticket\/([^/]+)$/.exec(url.pathname)
+  if (method === "GET" && detailMatch) {
+    let ticketID: string
+    try {
+      ticketID = decodeURIComponent(detailMatch[1]!)
+    } catch {
+      sendJson(res, 400, { error: "invalid ticket id" })
+      return
+    }
+    try {
+      const detail = await options.ticket(ticketID)
+      if (!detail) {
+        sendJson(res, 404, { error: "ticket not found" })
+        return
+      }
+      sendJson(res, 200, detail)
+    } catch (error) {
+      sendJson(res, 500, { error: describeError(error) })
+    }
+    return
+  }
+
   if (method === "POST" && url.pathname === "/trigger") {
     if (!isJsonContentType(req.headers["content-type"])) {
       // 不读 body，直接拒并断连：浏览器简单请求在这里就过不去。
@@ -386,37 +461,79 @@ const PANEL_HTML = `<!doctype html>
   .receipts .reason { color: #8b949e; flex: 1 1 240px; }
   .accepted { color: #3fb950; font-size: 12px; font-weight: 600; }
   .rejected { color: #f85149; font-size: 12px; font-weight: 600; }
+  a { color: #58a6ff; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .back { font-size: 12px; }
+  .hint { color: #8b949e; font-size: 12px; margin: 0 0 12px; }
+  .hint code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #c9d1d9; }
+  .id-link { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  table.meta { margin-bottom: 8px; }
+  table.meta th { width: 110px; white-space: nowrap; background: #161b22; }
+  .pre { margin: 0; padding: 12px 14px; background: #161b22; border: 1px solid #21262d; border-radius: 8px;
+         font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+         white-space: pre-wrap; word-break: break-word; max-height: 420px; overflow: auto; }
+  .pre.empty { color: #8b949e; font-family: inherit; }
+  .stack { display: block; }
+  .row-head { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+  .body { margin-top: 4px; white-space: pre-wrap; word-break: break-word; color: #c9d1d9; }
+  .err { margin-top: 4px; color: #f85149; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+  .dead { color: #f85149; font-size: 11px; font-weight: 600; }
   [hidden] { display: none !important; }
 </style>
 </head>
 <body>
 <header>
-  <h1>Superagent 面板</h1>
+  <h1 id="page-title">Superagent 面板</h1>
+  <a id="back" class="back" href="/" hidden>← 返回面板</a>
   <span id="conn" class="conn" hidden>连接断开，正在重试…</span>
 </header>
 <main>
-  <section id="stats" class="stats"></section>
+  <div id="board-view">
+    <section id="stats" class="stats"></section>
 
-  <h2>工单</h2>
-  <table>
-    <thead>
-      <tr><th>ID</th><th>标题</th><th>状态</th><th>更新时间</th></tr>
-    </thead>
-    <tbody id="tickets">
-      <tr><td colspan="4" class="empty">加载中…</td></tr>
-    </tbody>
-  </table>
+    <h2>工单</h2>
+    <table>
+      <thead>
+        <tr><th>ID</th><th>标题</th><th>状态</th><th>更新时间</th></tr>
+      </thead>
+      <tbody id="tickets">
+        <tr><td colspan="4" class="empty">加载中…</td></tr>
+      </tbody>
+    </table>
 
-  <h2>最近事件</h2>
-  <ul id="receipts" class="receipts">
-    <li class="empty">加载中…</li>
-  </ul>
+    <h2>最近事件</h2>
+    <ul id="receipts" class="receipts">
+      <li class="empty">加载中…</li>
+    </ul>
+  </div>
+
+  <div id="ticket-view" hidden>
+    <table class="meta">
+      <tbody id="ticket-meta"><tr><td class="empty">加载中…</td></tr></tbody>
+    </table>
+    <h2>汇报全文</h2>
+    <pre id="ticket-report" class="pre empty">加载中…</pre>
+    <h2>投给 worker 的输入</h2>
+    <ul id="ticket-inputs" class="receipts"><li class="empty">加载中…</li></ul>
+    <h2>队列消息</h2>
+    <ul id="ticket-effects" class="receipts"><li class="empty">加载中…</li></ul>
+  </div>
+
+  <div id="dead-view" hidden>
+    <p class="hint">这些消息重试到上限后被放弃，不会自动重发。修复原因后由 Router 用 <code>superagent_retry_dead</code> 重新投递。</p>
+    <ul id="dead-list" class="receipts"><li class="empty">加载中…</li></ul>
+  </div>
 </main>
 <script>
 (function () {
   'use strict'
 
+  var path = location.pathname
+  var mode = path.indexOf('/ticket/') === 0 ? 'ticket' : (path === '/dead' ? 'dead' : 'board')
+  var ticketID = mode === 'ticket' ? decodeURIComponent(path.slice('/ticket/'.length)) : null
+
   var connBanner = document.getElementById('conn')
+  var backLink = document.getElementById('back')
 
   // 所有要拼进 HTML 的字符串都先过这里，含 & < > " ' 五个字符。
   function esc(value) {
@@ -427,6 +544,23 @@ const PANEL_HTML = `<!doctype html>
       if (ch === '"') return '&quot;'
       return '&#39;'
     })
+  }
+
+  // 需要拼结构时用这个：只设 textContent，天然不用转义。
+  function el(tag, className, text) {
+    var node = document.createElement(tag)
+    if (className) node.className = className
+    if (text !== undefined && text !== null) node.textContent = String(text)
+    return node
+  }
+
+  function clear(node) {
+    while (node.firstChild) node.removeChild(node.firstChild)
+  }
+
+  function emptyRow(list, text) {
+    clear(list)
+    list.appendChild(el('li', 'empty', text))
   }
 
   function relTime(ts) {
@@ -461,75 +595,227 @@ const PANEL_HTML = `<!doctype html>
     document.getElementById('stats').innerHTML =
       '<div class="stat"><span class="label">状态</span><span class="value ' + (data.paused ? 'paused' : 'running') + '">' + (data.paused ? '已暂停' : '运行中') + '</span></div>' +
       '<div class="stat"><span class="label">队列待投递</span><span class="value">' + esc(queue.pending) + '</span></div>' +
-      '<div class="stat"><span class="label">死信</span><span class="value">' + esc(queue.dead) + '</span></div>' +
+      '<div class="stat"><span class="label">死信</span><span class="value"><a href="/dead">' + esc(queue.dead) + '</a></span></div>' +
       '<div class="stat"><span class="label">工单</span><span class="value">' + esc(tickets) + '</span></div>'
   }
 
   function renderTickets(tickets) {
     var body = document.getElementById('tickets')
+    clear(body)
     if (!tickets.length) {
-      body.innerHTML = '<tr><td colspan="4" class="empty">暂无工单</td></tr>'
+      var none = el('tr')
+      var cell = el('td', 'empty', '暂无工单')
+      cell.colSpan = 4
+      none.appendChild(cell)
+      body.appendChild(none)
       return
     }
-    body.innerHTML = tickets.map(function (t) {
-      var needs = t.needsPerson ? ' <span class="needs">需要人</span>' : ''
-      return '<tr class="' + (t.needsPerson ? 'needs-person' : '') + '">' +
-        '<td class="id">' + esc(t.id) + '</td>' +
-        '<td>' + esc(t.title) + needs + '</td>' +
-        '<td><span class="state ' + stateClass(t.state) + '">' + esc(t.state) + '</span></td>' +
-        '<td title="' + esc(absTime(t.updatedAt)) + '">' + esc(relTime(t.updatedAt)) + '</td>' +
-      '</tr>'
-    }).join('')
+    tickets.forEach(function (t) {
+      var row = el('tr', t.needsPerson ? 'needs-person' : '')
+      var idCell = el('td', 'id')
+      var link = el('a', 'id-link', t.id)
+      link.href = '/ticket/' + encodeURIComponent(t.id)
+      idCell.appendChild(link)
+      row.appendChild(idCell)
+
+      var titleCell = el('td', '', t.title)
+      if (t.needsPerson) titleCell.appendChild(el('span', 'needs', '需要人'))
+      row.appendChild(titleCell)
+
+      var stateCell = el('td')
+      stateCell.appendChild(el('span', 'state ' + stateClass(t.state), t.state))
+      row.appendChild(stateCell)
+
+      var timeCell = el('td', '', relTime(t.updatedAt))
+      timeCell.title = absTime(t.updatedAt)
+      row.appendChild(timeCell)
+
+      body.appendChild(row)
+    })
   }
 
   function renderReceipts(receipts) {
     var list = document.getElementById('receipts')
+    clear(list)
     if (!receipts.length) {
-      list.innerHTML = '<li class="empty">暂无事件</li>'
+      list.appendChild(el('li', 'empty', '暂无事件'))
       return
     }
-    list.innerHTML = receipts.map(function (r) {
-      var accepted = r.accepted
-        ? '<span class="accepted">接受</span>'
-        : '<span class="rejected">拒绝</span>'
-      return '<li>' +
-        '<span class="time">' + esc(relTime(r.at)) + '</span>' +
-        accepted +
-        '<span class="source">' + esc(r.source) + '</span>' +
-        '<span class="title">' + esc(r.title) + '</span>' +
-        '<span class="reason">' + esc(r.reason) + '</span>' +
-      '</li>'
-    }).join('')
+    receipts.forEach(function (r) {
+      var item = el('li')
+      item.appendChild(el('span', 'time', relTime(r.at)))
+      item.appendChild(el('span', r.accepted ? 'accepted' : 'rejected', r.accepted ? '接受' : '拒绝'))
+      item.appendChild(el('span', 'source', r.source))
+      item.appendChild(el('span', 'title', r.title))
+      item.appendChild(el('span', 'reason', r.reason))
+      list.appendChild(item)
+    })
   }
 
-  function render(data) {
+  function renderBoard(data) {
     renderStats(data)
     renderTickets(Array.isArray(data.tickets) ? data.tickets : [])
     renderReceipts(Array.isArray(data.receipts) ? data.receipts : [])
+  }
+
+  function metaRow(label, value, title) {
+    var row = el('tr')
+    row.appendChild(el('th', '', label))
+    var cell = el('td')
+    if (value && value.nodeType) cell.appendChild(value)
+    else cell.textContent = value === undefined || value === null ? '' : String(value)
+    if (title) cell.title = title
+    row.appendChild(cell)
+    return row
+  }
+
+  function stateNode(state) {
+    return el('span', 'state ' + stateClass(state), state)
+  }
+
+  function idNode(text) {
+    return el('span', 'id', text)
+  }
+
+  function renderTicket(d) {
+    document.getElementById('page-title').textContent = d.title || d.id
+    backLink.hidden = false
+
+    var meta = document.getElementById('ticket-meta')
+    clear(meta)
+    meta.appendChild(metaRow('工单', idNode(d.id)))
+    meta.appendChild(metaRow('标题', d.title))
+    meta.appendChild(metaRow('状态', stateNode(d.state)))
+    meta.appendChild(metaRow('worker 会话', idNode(d.workerSessionID)))
+    meta.appendChild(metaRow('创建', relTime(d.createdAt), absTime(d.createdAt)))
+    meta.appendChild(metaRow('更新', relTime(d.updatedAt), absTime(d.updatedAt)))
+    meta.appendChild(metaRow('请求', d.request))
+
+    var report = document.getElementById('ticket-report')
+    if (d.report) {
+      report.classList.remove('empty')
+      // 正文可能很长、包含任意字符，直接给 textContent。
+      report.textContent = '[' + d.report.status + ' · ' + relTime(d.report.at) + ']\n\n' + d.report.message
+    } else {
+      report.classList.add('empty')
+      report.textContent = '还没有汇报'
+    }
+
+    var inputs = document.getElementById('ticket-inputs')
+    var list = Array.isArray(d.inputs) ? d.inputs : []
+    if (!list.length) {
+      emptyRow(inputs, '没有插过话')
+    } else {
+      clear(inputs)
+      list.forEach(function (i) {
+        var item = el('li', 'stack')
+        var head = el('span', 'row-head')
+        head.appendChild(el('span', 'time', relTime(i.at)))
+        head.appendChild(el('span', i.from === 'person' ? 'source' : 'reason', i.from === 'person' ? '人' : 'Router'))
+        if (i.urgent) head.appendChild(el('span', 'needs', '插话'))
+        item.appendChild(head)
+        item.appendChild(el('div', 'body', i.text))
+        inputs.appendChild(item)
+      })
+    }
+
+    renderEffects(document.getElementById('ticket-effects'), d.effects, '没有排队消息')
+  }
+
+  function renderEffects(node, effects, emptyText) {
+    var list = Array.isArray(effects) ? effects : []
+    if (!list.length) {
+      emptyRow(node, emptyText)
+      return
+    }
+    clear(node)
+    list.forEach(function (e) {
+      var item = el('li', 'stack')
+      var head = el('span', 'row-head')
+      head.appendChild(el('span', 'time', relTime(e.createdAt)))
+      head.appendChild(el('span', 'source', e.kind))
+      head.appendChild(el('span', 'reason', '第 ' + e.attempts + ' 次'))
+      if (e.dead) head.appendChild(el('span', 'dead', '已放弃'))
+      item.appendChild(head)
+      if (e.lastError) item.appendChild(el('div', 'err', e.lastError))
+      item.appendChild(el('div', 'body', e.text))
+      node.appendChild(item)
+    })
+  }
+
+  function renderDead(dead) {
+    document.getElementById('page-title').textContent = '死信'
+    backLink.hidden = false
+    var list = document.getElementById('dead-list')
+    if (!Array.isArray(dead) || !dead.length) {
+      emptyRow(list, '没有死信')
+      return
+    }
+    clear(list)
+    dead.forEach(function (e) {
+      var item = el('li', 'stack')
+      var head = el('span', 'row-head')
+      head.appendChild(el('span', 'time', relTime(e.createdAt)))
+      head.appendChild(el('span', 'source', e.kind))
+      head.appendChild(el('span', 'reason', '第 ' + e.attempts + ' 次'))
+      if (e.ticketID) {
+        var link = el('a', 'id-link', e.ticketID)
+        link.href = '/ticket/' + encodeURIComponent(e.ticketID)
+        head.appendChild(link)
+      }
+      head.appendChild(el('span', 'dead', '已放弃'))
+      item.appendChild(head)
+      if (e.lastError) item.appendChild(el('div', 'err', e.lastError))
+      item.appendChild(el('div', 'body', e.text))
+      list.appendChild(item)
+    })
   }
 
   function setConnected(ok) {
     connBanner.hidden = ok
   }
 
+  function getJSON(url) {
+    return fetch(url, { cache: 'no-store', headers: { accept: 'application/json' } }).then(function (res) {
+      if (res.status === 404) throw new Error('not found')
+      if (!res.ok) throw new Error('HTTP ' + res.status)
+      return res.json()
+    })
+  }
+
   function refresh() {
-    fetch('/api/board', { cache: 'no-store', headers: { accept: 'application/json' } })
-      .then(function (res) {
-        if (!res.ok) throw new Error('HTTP ' + res.status)
-        return res.json()
-      })
+    var url = mode === 'ticket'
+      ? '/api/ticket/' + encodeURIComponent(ticketID)
+      : (mode === 'dead' ? '/api/dead' : '/api/board')
+
+    getJSON(url)
       .then(function (data) {
-        render(data)
+        if (mode === 'ticket') renderTicket(data)
+        else if (mode === 'dead') renderDead(data.dead)
+        else renderBoard(data)
         setConnected(true)
       })
-      .catch(function () {
+      .catch(function (error) {
         // 刷新失败不清空已有内容，只显示提示，下一轮继续重试。
         setConnected(false)
+        if (error && error.message === 'not found' && mode === 'ticket') {
+          document.getElementById('page-title').textContent = '找不到这个工单'
+          emptyRow(document.getElementById('ticket-inputs'), '工单不存在：' + ticketID)
+        }
       })
   }
 
+  // 只显示当前路径对应的视图。
+  if (mode === 'ticket') {
+    document.getElementById('board-view').hidden = true
+    document.getElementById('ticket-view').hidden = false
+  } else if (mode === 'dead') {
+    document.getElementById('board-view').hidden = true
+    document.getElementById('dead-view').hidden = false
+  }
+
   refresh()
-  setInterval(refresh, 2000)
+  setInterval(refresh, mode === 'board' ? 2000 : 3000)
 })()
 </script>
 </body>

@@ -10,7 +10,7 @@
  */
 import { Plugin } from "@opencode/plugin"
 
-import { isDead, newEffect, revive, stats } from "./core/effects.js"
+import { isDead, newEffect, revive, stats, type Effect } from "./core/effects.js"
 import { parseTrigger } from "./core/source.js"
 import { spill } from "./core/spill.js"
 import {
@@ -31,7 +31,7 @@ import { parseModelRef, type ModelRef } from "./host/models.js"
 import { enqueue, startQueue } from "./host/queue.js"
 import { recoverTickets } from "./host/recover.js"
 import { ensureRouter, ROUTER_TITLE } from "./host/router.js"
-import { startServer, type StartedServer } from "./host/server.js"
+import { startServer, type EffectView, type StartedServer } from "./host/server.js"
 import { intake } from "./host/trigger.js"
 import { notifyQuietly, spawnWorker, wake, type Ctx } from "./host/sessions.js"
 import {
@@ -458,6 +458,19 @@ async function registerTools(ctx: Ctx, config: Config): Promise<void> {
   })
 }
 
+/** 详情页与死信页共用的投影：只暴露界面要显示的字段。 */
+const toEffectView = (effect: Effect): EffectView => ({
+  id: effect.id,
+  kind: effect.kind,
+  ticketID: effect.ticketID ?? null,
+  attempts: effect.attempts,
+  nextAt: effect.nextAt,
+  createdAt: effect.createdAt,
+  lastError: effect.lastError ?? null,
+  text: effect.text,
+  dead: isDead(effect),
+})
+
 export default Plugin.define({
   id: "superagent",
   async setup(ctx) {
@@ -518,6 +531,39 @@ export default Plugin.define({
               })),
             }
           },
+          ticket: async (id) => {
+            const ticket = await getTicket(ctx.storage, id)
+            if (!ticket) return null
+            const effects = (await listEffects(ctx.storage))
+              .filter((effect) => effect.ticketID === id)
+              .sort((a, b) => a.createdAt - b.createdAt)
+              .map(toEffectView)
+            return {
+              id: ticket.id,
+              title: ticket.title,
+              state: ticket.state,
+              request: ticket.request,
+              workerSessionID: ticket.workerSessionID,
+              createdAt: ticket.createdAt,
+              updatedAt: ticket.updatedAt,
+              report: ticket.report
+                ? { status: ticket.report.status, message: ticket.report.message, at: ticket.report.at }
+                : null,
+              inputs: (ticket.inputs ?? []).map((input) => ({
+                at: input.at,
+                from: input.from,
+                urgent: input.urgent,
+                text: input.text,
+              })),
+              effects,
+            }
+          },
+          deadLetters: async () =>
+            (await listEffects(ctx.storage))
+              .filter(isDead)
+              .sort((a, b) => b.createdAt - a.createdAt)
+              .slice(0, 50)
+              .map(toEffectView),
           onTrigger: async (payload) => {
             const parsed = parseTrigger(payload, Date.now())
             if (!parsed.ok) return { status: "rejected", reason: parsed.error }

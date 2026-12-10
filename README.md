@@ -87,10 +87,18 @@ curl -s localhost:7419/trigger -H 'content-type: application/json' -d '{
 
 # 看板
 open http://127.0.0.1:7419/
+open http://127.0.0.1:7419/ticket/T-xxxx      # 单个工单：汇报全文、插话记录、队列消息
+open http://127.0.0.1:7419/dead               # 死信：放弃投递的消息与失败原因
 
 # 机器可读
 curl -s localhost:7419/api/board
+curl -s localhost:7419/api/ticket/T-xxxx
+curl -s localhost:7419/api/dead
 ```
+
+三个页面共用同一份内联 HTML，由前端按路径选视图，没有外部资源、没有构建步骤。
+详情页加载工单**完整汇报**（`reportLimit` 截断只影响投给 Router 的那一份，全文一直留在工单里）、
+投给 worker 的插话记录、以及属于这个工单的队列消息（死信会标出来并给失败原因）。
 
 字段只有 `body` 必填。`id` 缺省时按来源 + 正文指纹生成，`thread` 缺省等于 `id`，
 `source` 取值 `http`/`github`/`im`/`manual`，`hint` 取 `request`（来源确认是请求）或 `noise`（已知噪音）。

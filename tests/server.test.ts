@@ -5,8 +5,10 @@ import { afterEach, describe, expect, it } from "vitest"
 import {
   startServer,
   type BoardData,
+  type EffectView,
   type ServerOptions,
   type StartedServer,
+  type TicketDetail,
 } from "../src/host/server.js"
 
 const BOARD: BoardData = {
@@ -16,6 +18,43 @@ const BOARD: BoardData = {
   receipts: [
     { at: Date.now(), title: "PR 有新评论", source: "github", accepted: true, reason: "交给模型判断" },
   ],
+}
+
+const TICKET: TicketDetail = {
+  id: "T-1",
+  title: "示例工单",
+  state: "open",
+  request: "把重试逻辑改成幂等",
+  workerSessionID: "ses_worker",
+  createdAt: 1_700_000_000_000,
+  updatedAt: 1_700_000_100_000,
+  report: { status: "progress", message: "已经改到一半", at: 1_700_000_100_000 },
+  inputs: [{ at: 1_700_000_050_000, from: "router", urgent: false, text: "别忘了加测试" }],
+  effects: [
+    {
+      id: "report-T-1-1",
+      kind: "notice",
+      ticketID: "T-1",
+      attempts: 0,
+      nextAt: 1_700_000_100_000,
+      createdAt: 1_700_000_100_000,
+      lastError: null,
+      text: "进度汇报",
+      dead: false,
+    },
+  ],
+}
+
+const DEAD: EffectView = {
+  id: "wake-x-1",
+  kind: "wake",
+  ticketID: "T-1",
+  attempts: 5,
+  nextAt: 1_700_000_200_000,
+  createdAt: 1_700_000_090_000,
+  lastError: "会话不存在",
+  text: "一条没送到的消息",
+  dead: true,
 }
 
 const started: StartedServer[] = []
@@ -30,6 +69,8 @@ async function boot(overrides: Partial<ServerOptions> = {}): Promise<StartedServ
     port: 0,
     board: async () => BOARD,
     onTrigger: async () => ({ status: "accepted", reason: "ok" }),
+    ticket: async (id) => (id === TICKET.id ? TICKET : null),
+    deadLetters: async () => [DEAD],
     ...overrides,
   })
   started.push(server)
@@ -247,5 +288,77 @@ describe("跨站请求的防线", () => {
       JSON.stringify({ body: "一条够长的事件正文" }),
     )
     expect(res.status).toBe(200)
+  })
+})
+
+describe("工单详情的路由", () => {
+  it("/api/ticket/<id> 返回完整详情，含汇报全文与队列消息", async () => {
+    const server = await boot()
+    const res = await fetch(`${server.url}/api/ticket/T-1`)
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as TicketDetail
+    expect(body.id).toBe("T-1")
+    expect(body.report?.message).toBe("已经改到一半")
+    expect(body.inputs[0]?.text).toBe("别忘了加测试")
+    expect(body.effects[0]?.id).toBe("report-T-1-1")
+  })
+
+  it("工单不存在返回 404", async () => {
+    const server = await boot()
+    const res = await fetch(`${server.url}/api/ticket/nope`)
+    expect(res.status).toBe(404)
+    expect(await res.json()).toEqual({ error: "ticket not found" })
+  })
+
+  it("id 会先做 URL 解码再查", async () => {
+    let seen = ""
+    const server = await boot({
+      ticket: async (id) => {
+        seen = id
+        return TICKET
+      },
+    })
+    await fetch(`${server.url}/api/ticket/${encodeURIComponent("工单 1")}`)
+    expect(seen).toBe("工单 1")
+  })
+
+  it("非法的百分号编码返回 400", async () => {
+    const server = await boot()
+    const res = await fetch(`${server.url}/api/ticket/%E0%A4%A`)
+    expect(res.status).toBe(400)
+  })
+
+  it("/ticket/<id> 返回同一份内联页（前端按路径选视图）", async () => {
+    const server = await boot()
+    const res = await fetch(`${server.url}/ticket/T-1`)
+    const html = await res.text()
+    expect(res.status).toBe(200)
+    expect(html).toContain('id="ticket-report"')
+    expect(html).toContain('id="dead-view"')
+  })
+})
+
+describe("死信页的路由", () => {
+  it("/api/dead 返回死信列表，带失败原因与正文", async () => {
+    const server = await boot()
+    const res = await fetch(`${server.url}/api/dead`)
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { dead: EffectView[] }
+    expect(body.dead).toHaveLength(1)
+    expect(body.dead[0]?.lastError).toBe("会话不存在")
+    expect(body.dead[0]?.text).toBe("一条没送到的消息")
+  })
+
+  it("/dead 返回同一份内联页", async () => {
+    const server = await boot()
+    const res = await fetch(`${server.url}/dead`)
+    expect(res.status).toBe(200)
+    expect(await res.text()).toContain('id="dead-list"')
+  })
+
+  it("没有死信时返回空数组而不是报错", async () => {
+    const server = await boot({ deadLetters: async () => [] })
+    const res = await fetch(`${server.url}/api/dead`)
+    expect(await res.json()).toEqual({ dead: [] })
   })
 })
