@@ -5,6 +5,16 @@
 import { unreadWorkerIdle } from "./core/viewed.js"
 
 /** 最小的客户端形状：只用到这三个方法。真实类型是 `@opencode/client` 的 OpenCodeClient。 */
+/**
+ * worker 一轮跑完的事件。宿主的事件总线上没有 `session.idle`（2026-12-10 真机探针，见 docs/api-notes.md），
+ * 执行结束（成功、失败、被打断）就是会话变空闲的时候。
+ */
+export const EXECUTION_END_EVENTS = [
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+] as const
+
 export interface ViewClient {
   readonly session: {
     get(input: { sessionID: string }): Promise<{ metadata?: unknown; time?: { idle?: number; viewed?: number } }>
@@ -57,10 +67,14 @@ export async function markWorkersViewed(client: () => ViewClient, signal: AbortS
 
   while (!signal.aborted) {
     try {
-      for await (const event of client().event.subscribe({ types: ["session.idle"], signal })) {
-        const sessionID = event.type === "session.idle" ? event.data?.sessionID : undefined
-        // 空闲事件先到，`time.idle` 写进会话信息稍后一点：等一下再读。
-        if (sessionID) void sleep(500, signal).then(() => mark(sessionID))
+      for await (const event of client().event.subscribe({ types: EXECUTION_END_EVENTS, signal })) {
+        const sessionID = (EXECUTION_END_EVENTS as readonly string[]).includes(event.type) ? event.data?.sessionID : undefined
+        // 执行结束的事件先到，`time.idle` 写进会话信息稍后一点：等一下再读，过几秒再补一次。
+        // 第二次多半什么都不做（已经标过了，或者还没变空闲）。
+        if (sessionID) {
+          void sleep(500, signal).then(() => mark(sessionID))
+          void sleep(3_000, signal).then(() => (signal.aborted ? undefined : mark(sessionID)))
+        }
       }
     } catch {
       // 断了：下面等一会儿重订阅。

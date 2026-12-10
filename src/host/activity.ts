@@ -127,7 +127,7 @@ export function startActivity(ctx: Ctx, options: ActivityOptions = {}): Activity
     // 这期间又跑起来了（被 tell、被人叫醒），或者已经是另一次停住：都不是这一次的事。
     if (!entry || entry.status !== "idle" || entry.since !== idleSince) return "not-idle"
 
-    // 事件是整个服务的，不分工作区：别的工作区的会话在我们的存储里查不到工单，到这里就结束了。
+    // 事件是整个服务的：不是 worker 的会话（用户自己的、Router）查不到工单，到这里就结束了。
     const ticket = await findByWorkerSession(ctx.storage, sessionID)
     if (!ticket) return "not-a-worker"
     // 还有消息在路上：送到之后它会再跑一轮，那一轮结束再说。

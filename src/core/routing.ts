@@ -22,7 +22,8 @@ export const MAX_RETIRED = 20
 export function switchRouter(record: RouterRecord | undefined, next: string): RouterRecord {
   if (!record) return { current: next, retired: [] }
   if (record.current === next) return record
-  const retired = [...record.retired.filter((id) => id !== next), record.current].slice(-MAX_RETIRED)
+  // current 为空：只记过换下来的、还没有现在的 Router（旧项目的 Router 先被停用，全局的还没建好）。
+  const retired = [...record.retired.filter((id) => id !== next), ...(record.current ? [record.current] : [])].slice(-MAX_RETIRED)
   return { current: next, retired }
 }
 
@@ -62,7 +63,7 @@ export function handoffNote(input: { readonly previous?: string; readonly ticket
     return `- ${ticket.id}「${ticket.title}」[${ticket.state}${flag}] ${last}`
   })
   return [
-    "[交接] 你现在是这个工作区的 Router。" +
+    "[交接] 你现在是 Router（全局唯一，所有项目的事都找你）。" +
       (input.previous ? `之前的 Router 会话（${input.previous}）已经停用，它的对话你看不到。` : ""),
     live.length === 0
       ? "目前没有未结束的工单，也没有需要人看的。"

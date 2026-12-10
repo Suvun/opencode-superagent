@@ -17,35 +17,34 @@ a local HTTP event intake and a read-only panel. The rest of the paper (IM intak
 
 ## Installation
 
-Not yet published to npm. **Install it per project**: put it in the `opencode.json` of the project that uses it.
-It creates a Router session and opens a local port in every directory where it is installed, so putting it in the global config means every project gets one;
-that is also why `opencode plugin list` only lists it in those projects. Two ways to install:
+Not yet published to npm. **Install it in the global config** (`~/.config/opencode/opencode.json`), once:
 
 ```jsonc
-// The project's opencode.json: install from git (recommended)
+// Global config: install from git
 { "plugins": ["github:starCarlos/opencode-superagent#main"] }
-
-// Local development: point at the repository root
-{ "plugins": ["./"] }
 ```
 
-`opencode plugin add github:starCarlos/opencode-superagent` also works, but it writes to the global config.
+Or `opencode plugin add github:starCarlos/opencode-superagent`, which writes to the global config.
+For the sidebar panel and auto-marking workers as read, install it as a package; see "Sidebar panel".
+
+Global install is required, not just recommended: the Router lives in its home directory, and its tools come from the plugin instance loaded there.
+If the plugin is only installed in some project, the Router session has no dispatch tools. Also don't install a second copy in a project's `opencode.json`:
+a plugin with the same name in the project config wins, so that project would run a different version.
 
 ## Usage
 
-1. There is a session titled **⚡ Super Router** (on first start its id is derived from a hash of the directory). Open it and talk.
-   If you cannot find it, or want a different one: in any session of this project, type `/super-router new` to create a new one,
-   or open a session yourself and type `/super-router here` to make it the Router. See "Routers can be created and replaced" below.
-   It belongs only to projects that have this plugin installed: in OpenCode you must open this project's directory to see it; other projects do not have it.
-   The host lists sessions by project id, and the project id comes from the repository's **root commit**. The Router's id is fixed and reused once created,
-   so if the root commit is rewritten after the Router is created (rebase, a later `git init`), the Router stays attached to the old project —
-   the session still exists and still receives messages, but it does not appear in the sidebar or in `opencode session list`. On every start the plugin now checks for this and moves it
-   back to the current project (`session.move`, **not verified on a real host**). When it cannot move it, the log gives its id,
-   and you can open it directly: `opencode run -s <id> --agent super-router`
-2. It `delegate`s your exact words, and a worker does the work in its own session (a top-level session, not under the Router; the reason is given later)
-3. The worker reports with `report`, and the Router relays it to you
+There is one Router for everything, like dsh-world's "home session": it lives in a fixed home directory (default `~/.local/share/opencode-superagent`,
+configurable with the `home` option) that is not any project. You tell it about work in all your projects, and it dispatches workers into the right one.
 
-The Router session's id is derived from a hash of the workspace directory (`ses_superagent_router_<hash>`). If it exists it is reused; if not, it is created.
+1. Open the home directory in OpenCode (`~/.local/share/opencode-superagent`). It has a session titled **⚡ Super Router**; open it and talk.
+   The plugin creates it on first start (its id is derived from a hash of the home directory). To use a different one: type `/super-router new` in any session,
+   or open a session yourself and type `/super-router here` to make it the Router. See "Routers can be created and replaced" below.
+   If it gets moved into some project, the plugin moves it back home on start.
+2. Say which project the work is for. It `delegate`s your exact words, and a worker is created in that project's directory and works in its own session
+   (a top-level session, not under the Router; the reason is given later).
+   The Router knows the projects you have opened in OpenCode (`superagent_projects` lists them) and accepts a name or an absolute path;
+   if you didn't say and context doesn't make it clear, it asks you which project.
+3. The worker reports with `report`, and the Router relays it to you
 
 ## Configuration
 
@@ -79,6 +78,7 @@ The Router session's id is derived from a hash of the workspace directory (`ses_
 | `failoverCooldownMinutes` | 10 | How long a failed provider cools down; during the cooldown, new sessions and switches skip it |
 | `maxWorkers` | 4 | Maximum number of tasks running at once; when full, `delegate` refuses and lists who holds the slots |
 | `reportLimit` | 1200 | Body limit when a report is delivered to the Router. Longer reports are truncated; the full text stays in the ticket |
+| `home` | `~/.local/share/opencode-superagent` | Home directory: the Router and Watchdog live here; it doesn't count as a project |
 | `port` | 7419 | Port of the local HTTP service (event intake + panel); `0` means do not start it |
 | `host` | `127.0.0.1` | Listen address. **By default it listens on this machine only.** Think carefully before changing it to `0.0.0.0` |
 | `allowedSenders` | No restriction | Which senders the event intake lets through, written as `"source:sender"` or `"source:*"`. Empty array = nobody is let through; a value of the wrong type is treated as an empty list. See "Event intake" |
@@ -93,7 +93,8 @@ If your config still has them, nothing breaks: the log gives a warning at startu
 
 | Tool | Used by | What it does |
 |---|---|---|
-| `superagent_delegate` | Router | Dispatch. Returns at once, does not wait. `request` holds the user's exact words; external events pass `trigger_id`; optional `note` |
+| `superagent_delegate` | Router | Dispatch. Returns at once, does not wait. `request` holds the user's exact words; external events pass `trigger_id`; `project` picks the project; optional `note` |
+| `superagent_projects` | Anyone | List known projects (ones opened in OpenCode), most recent first, with how many tickets are running in each |
 | `superagent_tickets` | Anyone | List tickets |
 | `superagent_ticket_detail` | Anyone | Full text of one ticket, including the original report text and the inputs that were delivered |
 | `superagent_stop_ticket` | Router | End a ticket and interrupt the worker, saying truthfully whether it was actually interrupted |
@@ -122,7 +123,7 @@ packed as a tarball and installed via `file:`, it becomes `{server: true, gui: t
 The reason is that the desktop main process only reads the `./gui-experimental` export of **installed packages**.
 
 ```sh
-pnpm run install:gui   # build the panel bundle → pnpm pack → point opencode.json at the tarball
+pnpm run install:gui   # build the panel bundle → pnpm pack → point this plugin's entry in the global opencode.json at the tarball (keeps options and other plugins; backs up first)
 # then restart the OpenCode app (not just the conversation)
 ```
 
@@ -210,7 +211,7 @@ Binding to loopback blocks the outside network, but **does not block web pages i
 **Model failover.**
 When the host hits a connection failure, timeout, rate limit or 5xx, it **retries the same model forever** and never reports a failure. If workers, Router and Watchdog use the same provider,
 one outage stalls all three, and nobody is left to tell you "it is stuck". So the plugin hooks into the host's `retry` hook:
-when a worker / Router / Watchdog in this workspace fails `failoverAttempts` times in a row on the same model (the first time for rate limiting),
+when a worker / Router / Watchdog fails `failoverAttempts` times in a row on the same model (the first time for rate limiting),
 it calls `switchModel` to the next model in the candidate list that is from a **different provider** and not in cooldown, and has the host retry at once. The failed provider cools down for
 `failoverCooldownMinutes` minutes, and newly dispatched tickets skip it during that time. Authentication failures and errors in the request itself do not switch (switching cannot fix them; a person should know).
 When no candidate is usable, it leaves the host's retries alone and hands off to the Watchdog's `retrying` signal. Sessions the user opened are not touched.
@@ -254,14 +255,16 @@ nor forwarded to the Router — forwarding would wake it to handle a ticket that
 At startup, tickets in `open` status are scanned: if the worker session still exists, it is sent a message "the process restarted, carry on" ("进程重启过"); if the session is gone, the ticket is marked failed.
 Tickets in `attention` (waiting for a person to decide) are not resumed — waking them automatically would be making the decision for that person.
 
-**Each workspace's data is kept separate.**
-The storage the host gives a plugin is **one copy for the whole plugin**, while `setup` runs once for each open directory. So the plugin adds a prefix derived from the directory to every key itself
-(`src/host/scope.ts`): tickets, delivery queue, receipts, "who is the Router" and pause state each have one copy per workspace.
-The consequences of not separating them actually happened: the panels of two workspaces showed the same tickets; each started its own queue, recovery scan, idle hook and Watchdog acting on the same tickets;
-the directory loaded later read someone else's Router from storage, took it as its own and "moved it back to the current project" — a Router session that had been used for a day was moved into another project.
-Records written before isolation sit under unprefixed keys: on its first start, each workspace claims the tickets whose worker sessions are in its own directory (and their queued messages);
-those whose owner cannot be identified stay where they are and are no longer read. Old Router pointers are not claimed; each workspace starts over from its own derived Router.
-**Not verified on a real host** (the case of multiple workspaces sharing storage was tested on a fake host). Known not to be claimed: tickets dispatched when older versions isolated the working directory per ticket (their session directory is not the workspace directory).
+**One dispatcher for all projects.**
+The host runs `setup` once per open project, but these instances share one plugin module (verified on a real host; see [docs/api-notes.md](docs/api-notes.md)).
+So module-level state picks one "leader" instance to run what must exist only once: the Router session, the delivery queue, restart recovery, the Watchdog, the status listener and the HTTP server.
+When the leader's project is closed, a project that is still open takes over (`src/host/global.ts`). Why not one copy per instance: event subscriptions are global,
+so every instance receives execution events for every project; the queue and Watchdog act on the same storage, so N copies would deliver and nudge N times.
+Hooks (idle, model retry, tool gate) fire per project, so every instance installs them and each handles the sessions in its own project.
+
+Tickets, the queue, receipts, "who is the Router", pause state and the concurrency limit are global, stored under the `ws/global/` prefix (`src/host/scope.ts`).
+**Old data is not migrated**: tickets stored per project (under `ws/<directory hash>/`) and older unprefixed records stay where they are; they do not reappear and are not resumed.
+Each project's old Router session still exists: when the plugin loads that project it marks it "stopped", and calling dispatch tools there points you to the current Router.
 
 **The Router structurally cannot do work.**
 The four permission actions `shell` / `edit` / `execute` / `subagent` are denied outright, not argued against in the prompt.
@@ -377,8 +380,8 @@ at most 200 characters; over that it is rejected outright, not truncated. Extern
 `tell` on a `done`/`failed` ticket reopens it, and the worker carries on in its original session, with its earlier context still there.
 `stopped` cannot — that was a person's decision; to carry on, dispatch again. Continuing **does not check the concurrency limit**.
 
-**Working directory: all workers share one workspace.**
-All workers work in the same workspace. The prompt explicitly forbids switching branches, or `git stash`/`reset`/`checkout`
+**Working directory: workers in the same project share one checkout.**
+A worker is created in the project directory given when it was dispatched, and workers of the same project work in the same checkout. The prompt explicitly forbids switching branches, or `git stash`/`reset`/`checkout`
 away others' changes; workers change only files related to their own task and `add` only their own files — switching branches in the same checkout would make them step on each other.
 Isolation between workers is **context** isolation (one separate session per ticket), not file system isolation.
 

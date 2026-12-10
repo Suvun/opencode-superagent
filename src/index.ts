@@ -12,11 +12,13 @@
  * Deliberately not here yet: IM/GitHub adapters, replying on the source
  * channel, subscription pass-through. See BACKLOG.md.
  */
+import { basename } from "node:path"
+
 import { Plugin } from "@opencode/plugin"
 
 import { effectID, isDead, newEffect, revive, stats, type Effect } from "./core/effects.js"
 import { isRetiredRouter, reportTarget } from "./core/routing.js"
-import { portForDirectory } from "./core/port.js"
+import { DEFAULT_PORT } from "./core/port.js"
 import { parseTrigger } from "./core/source.js"
 import { spill } from "./core/spill.js"
 import {
@@ -39,7 +41,9 @@ import { isTerminal, needsAttention, type ReportStatus, type Ticket, type Ticket
 import { DEFAULT_THRESHOLDS, formatDuration, type Thresholds } from "./core/watchdog.js"
 import { startActivity, summarizeMessage, type ActivityMonitor } from "./host/activity.js"
 import { cloneRules, DISPATCHER_PERMISSIONS } from "./host/permissions.js"
-import { claimLegacyRecords, scopedContext } from "./host/scope.js"
+import { globalContext } from "./host/scope.js"
+import { joinGlobal, leaderDirectory } from "./host/global.js"
+import { chooseProject, isProjectDirectory, listProjects, rememberProject, type KnownProject } from "./host/projects.js"
 import type { ModelRef } from "./host/models.js"
 import {
   DEFAULT_FAILOVER_ATTEMPTS,
@@ -53,7 +57,16 @@ import { installDispatcherGuard, type GuardHandle } from "./host/guard.js"
 import { isWorkerSession, workerMetadata } from "./core/viewed.js"
 import { enqueue, startQueue } from "./host/queue.js"
 import { recoverTickets } from "./host/recover.js"
-import { adoptRouter, createRouter, ensureRouter, replaceRouter, ROUTER_PERMISSIONS_KEY, ROUTER_TITLE } from "./host/router.js"
+import {
+  adoptRouter,
+  createRouter,
+  defaultHome,
+  ensureRouter,
+  replaceRouter,
+  retireProjectRouter,
+  ROUTER_PERMISSIONS_KEY,
+  ROUTER_TITLE,
+} from "./host/router.js"
 import { startServer, type EffectView, type StartedServer } from "./host/server.js"
 import { intake } from "./host/trigger.js"
 import { watchWorkers } from "./host/watch.js"
@@ -74,6 +87,7 @@ import {
   removeEffect,
   saveTicket,
   setPaused,
+  type KV,
 } from "./host/store.js"
 import { ROUTER_AGENT_ID, ROUTER_SYSTEM, WATCHDOG_AGENT_ID, WATCHDOG_SYSTEM, workerAssignment } from "./prompts.js"
 
@@ -82,8 +96,7 @@ const DEFAULT_WORKER_AGENT = "build"
 /**
  * 正在派单但还没落盘的数量，参与并发上限判断，堵住「检查完到建好之间」的窗口。
  *
- * 按工作区各记一份（用隔离后的存储对象当键）：插件模块在所有工作区之间是同一份，
- * 写成模块级变量的话，一个工作区正在派单会占掉另一个工作区的名额。
+ * 用存储对象当键：所有项目共用同一个全局存储对象，所以全局只有一份计数（并发上限是全局的）。
  */
 const pendingCounts = new WeakMap<object, { dispatch: number }>()
 function pendingOf(ctx: Ctx): { dispatch: number } {
@@ -132,6 +145,8 @@ interface Config {
   readonly reportLimit: number
   /** 本地 HTTP 服务的端口；0 表示不起服务 */
   readonly port: number
+  /** Router 和 Watchdog 住的家目录，不属于任何项目 */
+  readonly home: string
   readonly host: string
   /** 允许通过事件入口发起工作的发件人（`来源:发件人` 或 `来源:*`）；不配则不限制 */
   readonly allowedSenders?: readonly string[]
@@ -199,12 +214,9 @@ function readConfig(ctx: Ctx): Config {
     workerModels: parseModelList(ctx.options.workerModel),
     maxWorkers: positiveInt(ctx.options.maxWorkers, DEFAULT_MAX_WORKERS),
     reportLimit: positiveInt(ctx.options.reportLimit, DEFAULT_REPORT_LIMIT),
-    // 没显式配置端口就按工作区目录派生：插件是全局装的，每个目录各跑一份 setup，
-    // 固定端口会让除第一个之外的目录绑不上。见 core/port.ts。
-    port:
-      typeof ctx.options.port === "number" && ctx.options.port >= 0
-        ? Math.floor(ctx.options.port)
-        : portForDirectory(ctx.location.directory),
+    // 全局只有一个调度者、一个服务（见 host/global.ts），端口固定。
+    port: typeof ctx.options.port === "number" && ctx.options.port >= 0 ? Math.floor(ctx.options.port) : DEFAULT_PORT,
+    home: typeof ctx.options.home === "string" && ctx.options.home.trim() ? ctx.options.home.trim() : defaultHome(),
     host: typeof ctx.options.host === "string" && ctx.options.host ? ctx.options.host : "127.0.0.1",
     ...(ctx.options.allowedSenders === undefined || ctx.options.allowedSenders === null
       ? {}
@@ -227,6 +239,7 @@ const thresholdsOf = (config: Config): Thresholds => ({ ...DEFAULT_THRESHOLDS, s
 
 /** setup 里起起来、工具要读的东西。 */
 interface Runtime {
+  /** 状态监听只由当家的实例跑一份（事件订阅是全局的），别的实例读同一份。 */
   readonly activity: ActivityMonitor
   /** 模型失败自动切换。没配任何模型列表时不起，是 undefined。 */
   readonly failover?: FailoverHandle
@@ -251,6 +264,7 @@ function renderTicket(ticket: Ticket): string {
   const lines = [
     `${ticket.id}  ${ticket.title}  [${ticket.state}]`,
     `  worker: ${ticket.workerSessionID}`,
+    ...(ticket.project ? [`  项目: ${ticket.project}`] : []),
     `  请求: ${ticket.request.split("\n")[0]?.slice(0, 120) ?? ""}`,
   ]
   if (ticket.report) {
@@ -352,7 +366,8 @@ async function manageRouter(
   }
 
   const routerModel = modelFor(config, runtime, "router")
-  const options = routerModel ? { model: routerModel } : {}
+  // 新建的 Router 也住在家目录。
+  const options = { home: config.home, ...(routerModel ? { model: routerModel } : {}) }
 
   if (request.action === "new") {
     let next: string
@@ -460,6 +475,11 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
             type: "string",
             description: `可选。路由背景或用户明确说过的限制，最多 ${MAX_NOTE_CHARS} 字。不写实现方案——那是 worker 的事。`,
           },
+          project: {
+            type: "string",
+            description:
+              "worker 去哪个项目干活：已知项目的名字（superagent_projects 列出），或者绝对路径。只登记过一个项目时可以不填。用户没说清、上下文也判断不了，先问用户，不要猜。",
+          },
           title: { type: "string", description: "十个字以内的任务短名，用于列表显示" },
           agent: { type: "string", description: "可选，worker 使用的 agent，默认 build" },
         },
@@ -472,6 +492,7 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
           note?: unknown
           title?: unknown
           agent?: unknown
+          project?: unknown
         }
         const parentSessionID = context.sessionID as string
 
@@ -519,6 +540,9 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
           return json("调度已暂停，先 superagent_pause({paused:false}) 恢复。")
         }
 
+        const project = chooseProject(typeof args.project === "string" ? args.project : "", await knownProjects(ctx.storage, config.home))
+        if (!project.ok) return json(project.reason)
+
         const running = (await openTickets(ctx.storage)).filter((t) => t.state === "open")
         if (running.length + pendingOf(ctx).dispatch >= config.maxWorkers) {
           const names = running.map((t) => `${t.id}「${t.title}」`).join("、")
@@ -556,6 +580,7 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
               agent,
               ...(workerModel ? { model: workerModel } : {}),
               ticketID,
+              directory: project.directory,
             })
           } catch (error) {
             return json(`派单失败：${error instanceof Error ? error.message : String(error)}`)
@@ -568,6 +593,7 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
             parentSessionID,
             workerSessionID,
             now,
+            project: project.directory,
             ...(note ? { note } : {}),
             ...(origin ? { origin } : {}),
           })
@@ -584,12 +610,32 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
           }
 
           return json(
-            `已派单 ${ticketID}「${title}」，worker 会话 ${workerSessionID}。它跑完或要拍板时会回报。` +
+            `已派单 ${ticketID}「${title}」到 ${project.directory}，worker 会话 ${workerSessionID}。它跑完或要拍板时会回报。` +
               (ignoredRequest ? "注意：用了 trigger_id，worker 收到的是事件原文，你写的 request 没有采用；要补背景用 note。" : ""),
           )
         } finally {
           pending.dispatch -= 1
         }
+      },
+    })
+
+    editor.add({
+      name: "projects",
+      description: "列出已知项目（用户在 OpenCode 里打开过的），派单时 project 填其中的名字或路径。最近用过的在前。",
+      options: { namespace: "superagent" },
+      input: { type: "object", properties: {}, additionalProperties: false },
+      execute: async () => {
+        const projects = await knownProjects(ctx.storage, config.home)
+        if (projects.length === 0) return json("还没有登记过任何项目：用户在 OpenCode 里打开一个项目后就有了。也可以直接用绝对路径派单。")
+        const open = (await openTickets(ctx.storage)).filter((t) => t.project)
+        return json(
+          projects
+            .map((p) => {
+              const busy = open.filter((t) => t.project === p.directory).length
+              return `${p.name}  ${p.directory}  最近打开 ${new Date(p.seenAt).toISOString()}${busy ? `  进行中 ${busy} 单` : ""}`
+            })
+            .join("\n"),
+        )
       },
     })
 
@@ -785,6 +831,8 @@ async function registerTools(ctx: Ctx, config: Config, runtime: Runtime): Promis
         const signals = await currentSignals(ctx, { activity: runtime.activity, thresholds: thresholdsOf(config) }, Date.now())
         return json({
           paused: await isPaused(ctx.storage),
+          // 全局调度由哪个项目的实例在跑；家目录里住着 Router 和 Watchdog。
+          global: { leader: leaderDirectory() ?? null, home: config.home, port: config.port },
           max_workers: config.maxWorkers,
           running: open.filter((t) => t.state === "open").length,
           open_tickets: open.length,
@@ -1082,8 +1130,13 @@ const toEffectView = (effect: Effect): EffectView => ({
 
 const WORKER_TAGS_KEY = "state/worker-tags"
 
+/** 能派单的已知项目：存储里的登记再按现在的规则筛一遍（旧版本可能登记过用户主目录）。 */
+async function knownProjects(kv: KV, home: string): Promise<KnownProject[]> {
+  return (await listProjects(kv)).filter((project) => isProjectDirectory(project.directory, home))
+}
+
 /**
- * 给这个工作区以前建的 worker 会话补上 metadata 标记（见 core/viewed.ts）。每个工作区只做一次。
+ * 给以前建的 worker 会话补上 metadata 标记（见 core/viewed.ts）。只做一次。
  * 会话已经没了、或者宿主拒绝，都跳过：只是少一个自动标已读，不影响工单。
  */
 async function tagExistingWorkers(ctx: Ctx): Promise<number> {
@@ -1108,29 +1161,174 @@ async function tagExistingWorkers(ctx: Ctx): Promise<number> {
   return tagged
 }
 
+/** 当家的实例跑起来的东西（见 host/global.ts）。返回停下的函数。 */
+async function startGlobal(ctx: Ctx, config: Config, runtime: Runtime): Promise<() => Promise<void>> {
+  // 状态监听：事件订阅是全局的，只能跑一份。工具读 runtime.activity 拿到的就是这一份。
+  const activity = startActivity(ctx)
+  shared.activity = activity
+
+  // 全局一个 Router，住在家目录：有就复用，没有就建。
+  let routerSessionID: string | undefined
+  try {
+    routerSessionID = await ensureRouter(ctx, { model: modelFor(config, runtime, "router"), home: config.home })
+  } catch (error) {
+    console.error(`[superagent] 无法创建 ${ROUTER_TITLE} 会话：`, error)
+  }
+
+  // 先起队列，恢复时投递的 resume 消息才有地方落地。
+  const stopQueue = startQueue(ctx, { global: true })
+
+  try {
+    const recovered = await recoverTickets(ctx, (effect) => enqueue(ctx.storage, effect))
+    if (recovered.resumed > 0 || recovered.failed > 0) {
+      console.log(`[superagent] 恢复：${recovered.resumed} 个续跑，${recovered.failed} 个标记失败`)
+    }
+  } catch (error) {
+    console.error("[superagent] 恢复中断的工单时出错：", error)
+  }
+
+  // 以前建的 worker 会话没有标记，桌面端认不出来、不会自动标已读：补一次。只做一次。
+  await tagExistingWorkers(ctx).catch((error) => {
+    console.error("[superagent] 给已有 worker 会话补标记时出错：", error)
+  })
+
+  // Watchdog：定时收集信号，有新的才叫醒模型。间隔为 0 时不起。
+  let watchdog: WatchdogHandle | undefined
+  try {
+    watchdog = startWatchdog(ctx, {
+      intervalMinutes: config.watchdogIntervalMinutes,
+      activity,
+      thresholds: thresholdsOf(config),
+      model: () => modelFor(config, runtime, "watchdog"),
+      home: config.home,
+    })
+  } catch (error) {
+    console.error("[superagent] Watchdog 定时器没起来：", error)
+  }
+
+  // 事件入口 + 只读面板。没有 Router 就不起，否则进来的事件投不出去。
+  let server: StartedServer | undefined
+  if (config.port > 0 && routerSessionID) {
+    const router = routerSessionID
+    try {
+      server = await startServer({
+        port: config.port,
+        host: config.host,
+        board: async () => {
+          const tickets = await listTickets(ctx.storage)
+          const effects = await listEffects(ctx.storage)
+          const queue = stats(effects)
+          const receipts = await listReceipts(ctx.storage)
+          return {
+            paused: await isPaused(ctx.storage),
+            tickets: tickets.slice(0, 50).map((t) => ({
+              id: t.id,
+              title: t.title,
+              state: t.state,
+              updatedAt: t.updatedAt,
+              needsPerson: needsAttention(t),
+              ...(t.project ? { project: basename(t.project) } : {}),
+            })),
+            queue: { pending: queue.pending, dead: queue.dead },
+            receipts: receipts.slice(0, 30).map((r) => ({
+              at: r.at,
+              title: r.title,
+              source: r.source,
+              accepted: r.accepted,
+              reason: r.reason,
+            })),
+          }
+        },
+        ticket: async (id) => {
+          const ticket = await getTicket(ctx.storage, id)
+          if (!ticket) return null
+          const effects = (await listEffects(ctx.storage))
+            .filter((effect) => effect.ticketID === id)
+            .sort((a, b) => a.createdAt - b.createdAt)
+            .map(toEffectView)
+          return {
+            id: ticket.id,
+            title: ticket.title,
+            state: ticket.state,
+            request: ticket.request,
+            workerSessionID: ticket.workerSessionID,
+            createdAt: ticket.createdAt,
+            updatedAt: ticket.updatedAt,
+            report: ticket.report
+              ? { status: ticket.report.status, message: ticket.report.message, at: ticket.report.at }
+              : null,
+            inputs: (ticket.inputs ?? []).map((input) => ({
+              at: input.at,
+              from: input.from,
+              urgent: input.urgent,
+              text: input.text,
+            })),
+            effects,
+          }
+        },
+        deadLetters: async () =>
+          (await listEffects(ctx.storage))
+            .filter(isDead)
+            .sort((a, b) => b.createdAt - a.createdAt)
+            .slice(0, 50)
+            .map(toEffectView),
+        onTrigger: async (payload) => {
+          const parsed = parseTrigger(payload, Date.now())
+          if (!parsed.ok) return { status: "rejected", reason: parsed.error }
+          // Router 可能在运行中被换掉：每次都取现在的，启动时那个只是兜底。
+          const target = (await getRouterRecord(ctx.storage))?.current ?? router
+          const result = await intake(ctx, parsed.trigger, target, {
+            ...(config.allowedSenders ? { allowedSenders: config.allowedSenders } : {}),
+          })
+          return { status: result.status, reason: result.reason }
+        },
+      })
+      console.log(`[superagent] 事件入口与面板：${server.url}`)
+    } catch (error) {
+      // 端口被占之类不该拖垮插件，工具仍然可用。
+      console.error(`[superagent] 端口 ${config.port} 起服务失败：`, error)
+    }
+  }
+
+  return async () => {
+    watchdog?.stop()
+    stopQueue()
+    await server?.close().catch(() => {})
+    await activity.stop().catch(() => {})
+    if (shared.activity === activity) delete shared.activity
+  }
+}
+
+/** 所有实例共用的东西。插件模块在各项目之间是同一份，所以放模块级。 */
+const shared: { activity?: ActivityMonitor } = {}
+
+/** 还没有当家的实例（或者它的状态监听还没起来）时，工具读到的是这个：什么都没在听。 */
+const NO_ACTIVITY: ActivityMonitor = {
+  get: () => undefined,
+  snapshot: () => new Map(),
+  listening: () => false,
+  seen: () => 0,
+  stop: async () => {},
+}
+
 export default Plugin.define({
   id: "superagent",
   async setup(host) {
-    // 宿主的存储是整个插件一份，而 setup 是每个工作区跑一遍：先换成只看得见本工作区的存储，
-    // 下面所有代码拿到的都是它（见 host/scope.ts）。
-    const ctx = scopedContext(host)
+    // 全局一份存储（加了自己的前缀，和旧版本按项目分开存的记录互不相干，见 host/scope.ts）。
+    const ctx = globalContext(host)
     const config = readConfig(ctx)
     const removed = removedOptionsWarning(ctx.options)
     if (removed) console.warn(removed)
+    const directory = ctx.location.directory
 
-    // 隔离之前写下的记录混在一起：把属于这个工作区的认领过来，只做一次。
-    // 必须在建 Router、起队列、做恢复之前，否则它们看不到还在跑的旧工单。
-    try {
-      const claimed = await claimLegacyRecords(ctx, host.storage as never)
-      if (claimed.tickets > 0 || claimed.effects > 0) {
-        console.log(`[superagent] 认领了隔离之前的记录：${claimed.tickets} 张工单，${claimed.effects} 条排队消息`)
-      }
-    } catch (error) {
-      console.error("[superagent] 认领旧记录时出错（本工作区从空的存储开始）：", error)
+    // 记下这个项目，Router 派单时能按名字找到它。家目录、用户主目录不算项目。
+    if (isProjectDirectory(directory, config.home)) {
+      await rememberProject(ctx.storage as never, directory).catch((error) => {
+        console.error("[superagent] 登记项目失败：", error)
+      })
     }
 
-    // 状态监听最先起：它不依赖别的，工具（worker_trace、health）要读它的表。订阅失败只记日志。
-    const activity = startActivity(ctx)
+    // 以下每个项目的实例都装：钩子按项目触发，各管各项目里的会话（见 host/global.ts）。
 
     // 模型失败自动切换：只在配了模型列表时起。钩子挂不上只记日志，health 里看得到。
     let failover: FailoverHandle | undefined
@@ -1157,7 +1355,13 @@ export default Plugin.define({
       console.error("[superagent] 给调度会话装工具闸失败（只剩权限规则在拦）：", error)
     }
 
-    const runtime: Runtime = { activity, ...(failover ? { failover } : {}), ...(guard ? { guard } : {}) }
+    const runtime: Runtime = {
+      get activity() {
+        return shared.activity ?? NO_ACTIVITY
+      },
+      ...(failover ? { failover } : {}),
+      ...(guard ? { guard } : {}),
+    }
 
     await registerRouterAgent(ctx)
     // Watchdog 的 agent 挂不上不该连累工具：会话照样能建，只是没有它的提示词和 agent 级的 deny。
@@ -1174,33 +1378,7 @@ export default Plugin.define({
       console.error("[superagent] 注册 /super-router 命令失败（工具 superagent_router 仍可用）：", error)
     }
 
-    // 固定 id 的 Router 会话：有就复用，没有就建。
-    let routerSessionID: string | undefined
-    try {
-      routerSessionID = await ensureRouter(ctx, { model: modelFor(config, runtime, "router") })
-    } catch (error) {
-      console.error(`[superagent] 无法创建 ${ROUTER_TITLE} 会话：`, error)
-    }
-
-    // 先起队列，恢复时投递的 resume 消息才有地方落地。
-    const stopQueue = startQueue(ctx)
-
-    try {
-      const recovered = await recoverTickets(ctx, (effect) => enqueue(ctx.storage, effect))
-      if (recovered.resumed > 0 || recovered.failed > 0) {
-        console.log(`[superagent] 恢复：${recovered.resumed} 个续跑，${recovered.failed} 个标记失败`)
-      }
-    } catch (error) {
-      console.error("[superagent] 恢复中断的工单时出错：", error)
-    }
-
-    // 以前建的 worker 会话没有标记，桌面端认不出来、不会自动标已读：补一次。只做一次。
-    await tagExistingWorkers(ctx).catch((error) => {
-      console.error("[superagent] 给已有 worker 会话补标记时出错：", error)
-    })
-
     // worker 没汇报就停住：催一次，再犯上报给 Router。钩子是实验接口，挂不上不该拖垮插件。
-    // 钩子处理过的空闲要告诉状态监听，免得同一次空闲又被当成「停住了」上报一遍。
     let stopWatching: (() => Promise<void>) | undefined
     try {
       stopWatching = await watchWorkers(ctx)
@@ -1208,109 +1386,27 @@ export default Plugin.define({
       console.error("[superagent] 挂不上空闲钩子，worker 没汇报就停住时不会有人知道：", error)
     }
 
-    // Watchdog：定时收集信号，有新的才叫醒模型。间隔为 0 时不起。
-    let watchdog: WatchdogHandle | undefined
-    try {
-      watchdog = startWatchdog(ctx, {
-        intervalMinutes: config.watchdogIntervalMinutes,
-        activity,
-        thresholds: thresholdsOf(config),
-        model: () => modelFor(config, runtime, "watchdog"),
-      })
-    } catch (error) {
-      console.error("[superagent] Watchdog 定时器没起来：", error)
-    }
+    // 只能有一份的东西交给当家的实例；没有当家的，这个实例就当家。
+    const joined = joinGlobal(directory, () => startGlobal(ctx, config, runtime))
 
-    // 事件入口 + 只读面板。没有 Router 就不起，否则进来的事件投不出去。
-    let server: StartedServer | undefined
-    if (config.port > 0 && routerSessionID) {
-      const router = routerSessionID
-      try {
-        server = await startServer({
-          port: config.port,
-          host: config.host,
-          board: async () => {
-            const tickets = await listTickets(ctx.storage)
-            const effects = await listEffects(ctx.storage)
-            const queue = stats(effects)
-            const receipts = await listReceipts(ctx.storage)
-            return {
-              paused: await isPaused(ctx.storage),
-              tickets: tickets.slice(0, 50).map((t) => ({
-                id: t.id,
-                title: t.title,
-                state: t.state,
-                updatedAt: t.updatedAt,
-                needsPerson: needsAttention(t),
-              })),
-              queue: { pending: queue.pending, dead: queue.dead },
-              receipts: receipts.slice(0, 30).map((r) => ({
-                at: r.at,
-                title: r.title,
-                source: r.source,
-                accepted: r.accepted,
-                reason: r.reason,
-              })),
-            }
-          },
-          ticket: async (id) => {
-            const ticket = await getTicket(ctx.storage, id)
-            if (!ticket) return null
-            const effects = (await listEffects(ctx.storage))
-              .filter((effect) => effect.ticketID === id)
-              .sort((a, b) => a.createdAt - b.createdAt)
-              .map(toEffectView)
-            return {
-              id: ticket.id,
-              title: ticket.title,
-              state: ticket.state,
-              request: ticket.request,
-              workerSessionID: ticket.workerSessionID,
-              createdAt: ticket.createdAt,
-              updatedAt: ticket.updatedAt,
-              report: ticket.report
-                ? { status: ticket.report.status, message: ticket.report.message, at: ticket.report.at }
-                : null,
-              inputs: (ticket.inputs ?? []).map((input) => ({
-                at: input.at,
-                from: input.from,
-                urgent: input.urgent,
-                text: input.text,
-              })),
-              effects,
-            }
-          },
-          deadLetters: async () =>
-            (await listEffects(ctx.storage))
-              .filter(isDead)
-              .sort((a, b) => b.createdAt - a.createdAt)
-              .slice(0, 50)
-              .map(toEffectView),
-          onTrigger: async (payload) => {
-            const parsed = parseTrigger(payload, Date.now())
-            if (!parsed.ok) return { status: "rejected", reason: parsed.error }
-            // Router 可能在运行中被换掉：每次都取现在的，启动时那个只是兜底。
-            const target = (await getRouterRecord(ctx.storage))?.current ?? router
-            const result = await intake(ctx, parsed.trigger, target, {
-              ...(config.allowedSenders ? { allowedSenders: config.allowedSenders } : {}),
-            })
-            return { status: result.status, reason: result.reason }
-          },
-        })
-        console.log(`[superagent] 事件入口与面板：${server.url}`)
-      } catch (error) {
-        // 端口被占之类不该拖垮插件，工具仍然可用。
-        console.error(`[superagent] 端口 ${config.port} 起服务失败：`, error)
-      }
+    // 旧版本在这个项目里建过自己的 Router：等全局的 Router 建好后把它标成已停用。
+    const retire = () =>
+      retireProjectRouter(ctx, directory, config.home).catch((error) => {
+        console.error("[superagent] 停用这个项目的旧 Router 时出错：", error)
+      })
+    if (joined.leading) {
+      // 当家的等自己的全局部分起完再返回，和以前「setup 返回时 Router 已经在了」一样。
+      await joined.ready()
+      await retire()
+    } else {
+      // 别的实例不等：当家的实例可能正在别的项目里建会话，宿主为此加载这个实例时不能反过来等它。
+      void joined.ready().then(retire)
     }
 
     return async () => {
-      watchdog?.stop()
+      await joined.leave()
       await failover?.stop().catch(() => {})
-      await activity.stop().catch(() => {})
       await stopWatching?.().catch(() => {})
-      stopQueue()
-      await server?.close().catch(() => {})
     }
   },
 })

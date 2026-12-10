@@ -309,3 +309,23 @@ Verified in this repo, not host API facts:
 - Whether prompting a parent session from inside a child's tool call can
   deadlock.
 - Whether `create({ model })` on a worker session actually pins that model.
+
+## 跨项目：一个实例在别的项目里建会话、发消息（2026-12-10 真机探针，宿主 2.5.1）
+
+为「全局一个 Router」做的验证。探针插件装在两个临时项目 A、B，A 的实例在 setup 里操作：
+
+- `ctx.session.create({ location: { directory: B }, ... })` 成功，会话的 `location.directory` 和库里的 `directory` 都是 B。
+  在 B 里建会话会顺带把 B 的插件实例加载起来（B 的 setup 随即跑了一遍）。
+- A 的实例对 B 里的会话调 `ctx.session.synthetic` 和 `ctx.session.prompt` 都成功，消息进了 B 的会话，模型照常回复。
+  也就是说，会话接口按 sessionID 走，不受调用方所在项目限制。
+- 同一个插件在不同项目的实例共用一份模块：B 的 setup 看得到 A 在 `globalThis` 上留下的状态（同一个创建时间戳）。
+  可以用模块级变量保证全局只有一个实例管 Router、端口和队列。
+- 插件存储（`ctx.storage`）本来就是整个插件一份，不分项目。
+
+后续两个探针（同日）：
+
+- **事件订阅是全局的**：`ctx.event.subscribe` 在每个项目的实例里都收到所有项目会话的
+  `session.execution.started` / `succeeded`。所以按事件干活的东西（状态监听）全局只能跑一份，否则每个项目各处理一遍。
+- **钩子是按项目的**：`ctx.session.hook("experimental.idle")` 只对本项目的会话触发。重试钩子、工具改写同属钩子，按同样处理：
+  每个实例都装，各管各项目里的会话，不会重复。
+- 服务端事件总线上没有 `session.idle`，订阅它什么也收不到。

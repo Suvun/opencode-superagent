@@ -8,14 +8,11 @@
 import { Panel, Plugin, type PanelTab } from "@opencode/plugin/gui"
 import { createResource, createSignal, For, onCleanup, onMount, Show } from "solid-js"
 
-import { portForDirectory } from "./core/port.js"
+import { DEFAULT_PORT } from "./core/port.js"
 import { markWorkersViewed, type ViewClient } from "./gui-viewed.js"
 
-/** 服务端给每个工作区派生的端口，和 `src/core/port.ts` 是同一份实现。 */
-function baseURL(directory: string | undefined): string {
-  if (!directory) return "http://127.0.0.1:7419"
-  return `http://127.0.0.1:${portForDirectory(directory)}`
-}
+/** 全局只有一个调度服务，端口和服务端取自同一个常量（`src/core/port.ts`）。 */
+const BASE_URL = `http://127.0.0.1:${DEFAULT_PORT}`
 
 interface BoardTicket {
   id: string
@@ -23,6 +20,8 @@ interface BoardTicket {
   state: string
   updatedAt: number
   needsPerson: boolean
+  /** 项目目录名。全局 Router 之前的工单没有。 */
+  project?: string
 }
 
 interface BoardReceipt {
@@ -219,8 +218,8 @@ function TicketDetailView(props: { id: string; base: string; onBack: () => void 
   )
 }
 
-function Board(props: { directory?: string }) {
-  const base = () => baseURL(props.directory)
+function Board() {
+  const base = () => BASE_URL
   const [selected, setSelected] = createSignal<string | null>(null)
   const [board, { refetch }] = createResource(() => getJSON<BoardData>("/api/board", base()))
   const [dead, { refetch: refetchDead }] = createResource(() =>
@@ -272,6 +271,9 @@ function Board(props: { directory?: string }) {
                       <div style={{ display: "flex", gap: "8px", "flex-wrap": "wrap", "align-items": "baseline" }}>
                         <span style={{ ...mono, ...muted }}>{ticket.id}</span>
                         <span>{ticket.title}</span>
+                        <Show when={ticket.project}>
+                          <span style={{ ...muted, "font-size": "11px" }}>{ticket.project}</span>
+                        </Show>
                         <Show when={ticket.needsPerson}>
                           <span style={{ color: "#f0883e", "font-size": "11px" }}>需要人</span>
                         </Show>
@@ -330,7 +332,8 @@ export default Plugin.define({
       id: "board",
       region: "side",
       list: () => [tab],
-      render: (props) => <Board directory={props.session.directory} />,
+      // 看板是全局的：哪个项目里打开面板，看到的都是同一份。
+      render: () => <Board />,
     })
   },
 })

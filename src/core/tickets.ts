@@ -35,6 +35,7 @@ export interface OpenTicketInput {
   readonly now: number
   readonly note?: string
   readonly origin?: TicketOrigin
+  readonly project?: string
 }
 
 export function openTicket(input: OpenTicketInput): Ticket {
@@ -46,6 +47,7 @@ export function openTicket(input: OpenTicketInput): Ticket {
     ...(input.origin ? { origin: input.origin } : {}),
     parentSessionID: input.parentSessionID,
     workerSessionID: input.workerSessionID,
+    ...(input.project ? { project: input.project } : {}),
     state: "open",
     createdAt: input.now,
     updatedAt: input.now,

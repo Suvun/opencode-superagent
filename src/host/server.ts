@@ -12,6 +12,8 @@ export interface BoardTicket {
   readonly state: string
   readonly updatedAt: number
   readonly needsPerson: boolean
+  /** 项目目录名。全局 Router 之前的工单没有。 */
+  readonly project?: string
 }
 
 export interface BoardReceipt {

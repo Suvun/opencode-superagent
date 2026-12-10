@@ -2,14 +2,17 @@
  * 工具层的行为：用一个最小的假宿主把插件的 setup 真跑起来，再直接调注册进去的工具。
  * 这里测的是「几块纯逻辑接在一起之后」才会出的错——每块单独看都对。
  */
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { mkdirSync } from "node:fs"
+
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 
 import plugin from "../src/index.js"
 import { triggerKey, type Trigger } from "../src/core/source.js"
 import type { Ticket } from "../src/core/types.js"
 import { DEFAULT_THRESHOLDS } from "../src/core/watchdog.js"
 import { routerSessionID } from "../src/host/router.js"
-import { scopedContext, workspaceScope } from "../src/host/scope.js"
+import { globalContext } from "../src/host/scope.js"
+import { resetGlobal } from "../src/host/global.js"
 import type { Ctx } from "../src/host/sessions.js"
 import { intake } from "../src/host/trigger.js"
 import { watchdogTick } from "../src/host/watchdog.js"
@@ -17,7 +20,9 @@ import { resetFailoverState } from "../src/host/failover.js"
 import { ROUTER_AGENT_ID } from "../src/prompts.js"
 
 const DIRECTORY = "/tmp/superagent-tools-test"
-const ROUTER = routerSessionID(DIRECTORY)
+/** Router 和 Watchdog 住的家目录：不属于任何项目。 */
+const HOME = "/tmp/superagent-home-test"
+const ROUTER = routerSessionID(HOME)
 
 interface Rule {
   action: string
@@ -130,6 +135,8 @@ interface Host {
   effectKeys(): string[]
   /** 投给某个会话的消息，按到达顺序。 */
   sentTo(sessionID: string): Delivered[]
+  /** 卸载这个实例（插件清理）。重复调用没有副作用。 */
+  dispose(): Promise<void>
   /** 插件通过 `session.switchModel` 换过的模型，按调用顺序。 */
   readonly switches: Array<{ sessionID: string; model: { providerID: string; id: string } }>
   /** 模拟宿主准备重试一次失败的模型调用，返回钩子改过之后的重试决定。 */
@@ -150,8 +157,14 @@ let nextSession = 0
 
 const disposers: Array<() => Promise<void> | void> = []
 
+// 已知项目只列磁盘上还在的目录：测试用到的几个假项目目录先建出来。
+beforeAll(() => {
+  for (const dir of [DIRECTORY, "/tmp/superagent-notes", "/tmp/superagent-third"]) mkdirSync(dir, { recursive: true })
+})
+
 afterEach(async () => {
   while (disposers.length > 0) await disposers.pop()!()
+  resetGlobal()
 })
 
 interface BootOptions {
@@ -172,6 +185,10 @@ interface BootOptions {
   readonly legacy?: Record<string, unknown>
   /** 宿主像真的那样就地改 agent 的规则数组：每注册一次往后追加这条。 */
   readonly appendToAgentRules?: Rule
+  /** 启动前已存在的 Router 会话在哪个目录（配合 routerUnderProject），默认就在家目录。 */
+  readonly routerDirectory?: string
+  /** 启动前就存在的别的会话：id → 所在目录。 */
+  readonly presetSessions?: Record<string, string>
   /** 启动前已存在的 Router 会话身上的权限规则（配合 routerUnderProject）。 */
   readonly routerPermissions?: Rule[]
   /** 宿主的 `session.get` 不返回权限规则。 */
@@ -226,11 +243,14 @@ function eventStream(subscribers: Set<(event: unknown) => void>, signal?: AbortS
 }
 
 async function boot(boot: BootOptions = {}): Promise<Host> {
+  // 重启：旧实例先卸掉，和真实宿主一样。不卸的话它还占着全局调度的位置，新实例接不过来。
+  if (boot.restartOf) await boot.restartOf.dispose()
   const shared = boot.restartOf ?? boot.alongside
   const raw: Record<string, unknown> = shared?.raw ?? { ...boot.legacy }
   const directory = boot.directory ?? boot.restartOf?.directory ?? DIRECTORY
-  const project = directory === DIRECTORY ? "prj_test" : `prj_${workspaceScope(directory)}`
-  const kv = scopedView(raw, `ws/${workspaceScope(directory)}/`)
+  const project = directory === DIRECTORY ? "prj_test" : `prj_${directory.replace(/[^a-z0-9]/gi, "_")}`
+  // 插件的记录全局一份，放在 ws/global/ 下（见 host/scope.ts）。
+  const kv = scopedView(raw, "ws/global/")
   const directoryOf: Map<string, string> = shared?.directoryOf ?? new Map<string, string>()
   const delivered: Delivered[] = []
   const tools: Record<string, Tool> = {}
@@ -244,7 +264,14 @@ async function boot(boot: BootOptions = {}): Promise<Host> {
   if (boot.routerUnderProject) permissionsOf.set(ROUTER, boot.routerPermissions ?? [])
   /** 会话 id → 它归在哪个项目下。 */
   const sessions: Map<string, string> = shared?.sessions ?? new Map<string, string>()
-  if (boot.routerUnderProject) sessions.set(ROUTER, boot.routerUnderProject)
+  if (boot.routerUnderProject) {
+    sessions.set(ROUTER, boot.routerUnderProject)
+    directoryOf.set(ROUTER, boot.routerDirectory ?? HOME)
+  }
+  for (const [id, where] of Object.entries(boot.presetSessions ?? {})) {
+    sessions.set(id, `prj_${where}`)
+    directoryOf.set(id, where)
+  }
   const moves: string[] = []
   const created: Array<Record<string, unknown>> = []
   const unreachable = new Set<string>()
@@ -269,7 +296,7 @@ async function boot(boot: BootOptions = {}): Promise<Host> {
 
   const ctx = {
     // port 0：不起 HTTP 服务，这里只测工具。
-    options: { port: 0, ...boot.options },
+    options: { port: 0, home: HOME, ...boot.options },
     location: { directory, project: { id: project } },
     storage: {
       async get(key: string) {
@@ -374,13 +401,10 @@ async function boot(boot: BootOptions = {}): Promise<Host> {
         updates.push(input)
         if (Array.isArray(input.permissions)) permissionsOf.set(String(input.sessionID), input.permissions as Rule[])
       },
-      async move({ sessionID }: { sessionID: string }) {
+      async move({ sessionID, directory: target }: { sessionID: string; directory: string }) {
         moves.push(sessionID)
         if (boot.move === "throw") throw new Error("move refused")
-        if (boot.move !== "noop") {
-          sessions.set(sessionID, project)
-          directoryOf.set(sessionID, directory)
-        }
+        if (boot.move !== "noop") directoryOf.set(sessionID, target)
       },
       async switchAgent(input: { sessionID: string; agent: string }) {
         agentOf.set(input.sessionID, input.agent)
@@ -412,7 +436,13 @@ async function boot(boot: BootOptions = {}): Promise<Host> {
     },
   }
 
-  const dispose = await (plugin as unknown as { setup(ctx: unknown): Promise<() => Promise<void>> }).setup(ctx)
+  const cleanup = await (plugin as unknown as { setup(ctx: unknown): Promise<() => Promise<void>> }).setup(ctx)
+  let disposed = false
+  const dispose = async (): Promise<void> => {
+    if (disposed) return
+    disposed = true
+    await cleanup()
+  }
   disposers.push(dispose)
 
   const tickets = (): Ticket[] =>
@@ -421,8 +451,9 @@ async function boot(boot: BootOptions = {}): Promise<Host> {
       .map(([, value]) => value as Ticket)
 
   return {
-    // 和插件 setup 里用的是同一种隔离存储：测试直接调 host 层函数时看到的才是这个工作区的数据。
-    ctx: scopedContext(ctx as unknown as Ctx),
+    // 和插件 setup 里用的是同一份全局存储：测试直接调 host 层函数时看到的是插件看到的数据。
+    ctx: globalContext(ctx as unknown as Ctx),
+    dispose,
     raw,
     directory,
     directoryOf,
@@ -504,9 +535,13 @@ async function boot(boot: BootOptions = {}): Promise<Host> {
 }
 
 /** Router 派一单，返回落盘的工单。 */
-async function delegate(host: Host, request = "把重试逻辑改成幂等，并补上测试"): Promise<Ticket> {
+async function delegate(
+  host: Host,
+  request = "把重试逻辑改成幂等，并补上测试",
+  extra: Record<string, unknown> = {},
+): Promise<Ticket> {
   const before = new Set(host.tickets().map((ticket) => ticket.id))
-  const reply = await host.call("delegate", ROUTER, { request, title: "幂等重试" })
+  const reply = await host.call("delegate", ROUTER, { request, title: "幂等重试", ...extra })
   expect(reply).toContain("已派单")
   const created = host.tickets().find((ticket) => !before.has(ticket.id))
   if (!created) throw new Error("派单后没有新工单")
@@ -1004,13 +1039,14 @@ describe("答复之后原样再问一遍", () => {
 })
 
 describe("工作目录", () => {
-  it("worker 和别人共用工作区：会话不指定目录，并明确告诉 worker 不要切分支、不要动别人的改动", async () => {
+  it("worker 建在派单的项目目录里、和别人共用它：明确告诉 worker 不要切分支、不要动别人的改动", async () => {
     const host = await boot()
     const ticket = await delegate(host)
     const assignment = host.sentTo(ticket.workerSessionID)[0]!.text
 
     const session = host.created.find((entry) => entry.id === ticket.workerSessionID)!
-    expect(session.location).toBeUndefined()
+    expect(session.location).toEqual({ directory: DIRECTORY })
+    expect(ticket.project).toBe(DIRECTORY)
     expect(assignment).toContain("共用同一个工作目录")
     expect(assignment).toContain("不要切换分支")
   })
@@ -1086,36 +1122,47 @@ describe("投递被放弃时的工单标记", () => {
   })
 })
 
-describe("Router 会话的项目归属", () => {
-  // 宿主按项目 id 列会话，项目 id 取自仓库根提交。Router 的 id 固定、建好就复用，
-  // 所以根提交被改写之后它会一直挂在旧项目下：会话还在，界面里找不到。
+describe("Router 住在家目录", () => {
+  // 全局只有一个 Router，不属于任何项目：住在固定的家目录里，哪个项目打开都是它。
 
-  it("挂在旧项目下的 Router：启动时归回当前项目", async () => {
-    const host = await boot({ routerUnderProject: "prj_before_rebase" })
+  it("第一次启动：在家目录里建 Router", async () => {
+    const host = await boot()
+    expect(host.created.map((session) => session.id)).toEqual([ROUTER])
+    expect(host.created[0]!.location).toEqual({ directory: HOME })
+    expect(host.moves).toEqual([])
+  })
+
+  it("Router 被挪进了某个项目（或是旧版本建在项目里的）：启动时挪回家目录", async () => {
+    const host = await boot({ routerUnderProject: "prj_test", routerDirectory: DIRECTORY })
 
     expect(host.moves).toEqual([ROUTER])
-    expect(host.projectOf(ROUTER)).toBe("prj_test")
+    expect(host.directoryOf.get(ROUTER)).toBe(HOME)
     // 是复用，不是重建：历史还在同一个会话里。
     expect(host.created).toEqual([])
   })
 
-  it("本来就在当前项目下：不动它", async () => {
-    const host = await boot({ routerUnderProject: "prj_test" })
-    expect(host.moves).toEqual([])
-  })
-
-  it("第一次启动新建的 Router：不需要挪", async () => {
-    const host = await boot()
-    expect(host.created.map((session) => session.id)).toEqual([ROUTER])
+  it("本来就在家目录：不动它", async () => {
+    const host = await boot({ routerUnderProject: "prj_home" })
     expect(host.moves).toEqual([])
   })
 
   it.each(["noop", "throw"] as const)("宿主挪不动（%s）：不拖垮插件，Router 照常派单", async (move) => {
-    const host = await boot({ routerUnderProject: "prj_before_rebase", move })
+    const host = await boot({ routerUnderProject: "prj_test", routerDirectory: DIRECTORY, move })
 
     expect(host.moves).toEqual([ROUTER])
-    expect(host.projectOf(ROUTER)).toBe("prj_before_rebase")
     expect(await host.call("delegate", ROUTER, { request: "改重试逻辑" })).toContain("已派单")
+  })
+
+  it("家目录可以用选项 home 改", async () => {
+    const elsewhere = "/tmp/superagent-other-home"
+    const host = await boot({ options: { home: elsewhere } })
+    expect(host.router()!.current).toBe(routerSessionID(elsewhere))
+    expect(host.created[0]!.location).toEqual({ directory: elsewhere })
+  })
+
+  it("家目录不登记成项目", async () => {
+    const host = await boot({ directory: HOME })
+    expect(await host.call("projects", ROUTER)).toContain("还没有登记过任何项目")
   })
 })
 
@@ -1142,6 +1189,8 @@ describe("新建与更换 Super Router", () => {
     expect(session.agent).toBe("super-router")
     expect(session.title).toBe("⚡ Super Router")
     expect(JSON.stringify(session.permissions)).toContain('"action":"shell","resource":"*","effect":"deny"')
+    // 新建的也住在家目录，不在当前项目里。
+    expect(session.location).toEqual({ directory: HOME })
     // 旧会话还在，只是改了标题。
     expect(host.sessions.has(ROUTER)).toBe(true)
     expect(host.updates).toContainEqual({ sessionID: ROUTER, title: "⚡ Super Router（已停用）" })
@@ -2046,7 +2095,7 @@ describe("已移除的功能：旧配置和旧数据", () => {
       expect(ticket).not.toHaveProperty("speculative")
       expect(ticket).not.toHaveProperty("directory")
       const session = host.created.find((entry) => entry.id === ticket.workerSessionID)!
-      expect(session.location).toBeUndefined()
+      expect(session.location).toEqual({ directory: DIRECTORY })
       expect(host.sentTo(ticket.workerSessionID)[0]!.text).not.toContain("投机")
 
       expect(JSON.parse(await host.call("health", ROUTER))).not.toHaveProperty("speculation")
@@ -2138,75 +2187,100 @@ describe("已移除的功能：旧配置和旧数据", () => {
   })
 })
 
-describe("多个工作区共用宿主的存储", () => {
-  // 宿主给插件的存储是整个插件一份，而 setup 是每个打开的目录各跑一遍。
+describe("多个项目共用一个 Router", () => {
+  // 宿主为每个打开的项目各跑一遍 setup，但只有一个实例当家：Router、队列、Watchdog 全局一份。
   const NOTES = "/tmp/superagent-notes"
-  const NOTES_ROUTER = routerSessionID(NOTES)
 
-  it("各自的工单互相看不见", async () => {
-    const repo = await boot()
-    const notes = await boot({ alongside: repo, directory: NOTES })
-
-    const mine = await delegate(repo, "repo 里的任务")
-    expect(await notes.call("delegate", NOTES_ROUTER, { request: "笔记库里的任务", title: "整理笔记" })).toContain("已派单")
-
-    expect(repo.tickets().map((ticket) => ticket.title)).toEqual(["幂等重试"])
-    expect(notes.tickets().map((ticket) => ticket.title)).toEqual(["整理笔记"])
-    expect(await notes.call("tickets", NOTES_ROUTER)).not.toContain(mine.id)
-    expect(await repo.call("ticket_detail", ROUTER, { ticket_id: notes.tickets()[0]!.id })).toContain("没有")
-  })
-
-  it("各有各的 Router；后加载的工作区不会把别人的 Router 挪走", async () => {
+  it("只建一个 Router，在家目录；后加载的项目不再建", async () => {
     const repo = await boot()
     const notes = await boot({ alongside: repo, directory: NOTES })
 
     expect(repo.router()).toEqual({ current: ROUTER, retired: [] })
-    expect(notes.router()).toEqual({ current: NOTES_ROUTER, retired: [] })
-    expect(NOTES_ROUTER).not.toBe(ROUTER)
-    // repo 的 Router 还在 repo 里，没有被 notes 的启动碰过。
-    expect(notes.moves).toEqual([])
-    expect(repo.directoryOf.get(ROUTER)).toBe(repo.directory)
-    expect(notes.directoryOf.get(NOTES_ROUTER)).toBe(NOTES)
+    expect(notes.router()).toEqual({ current: ROUTER, retired: [] })
+    expect([...repo.created, ...notes.created].filter((c) => c.agent === "super-router")).toHaveLength(1)
+    expect(repo.directoryOf.get(ROUTER)).toBe(HOME)
   })
 
-  it("汇报只叫醒本工作区的 Router", async () => {
+  it("工单全局一份：哪个项目的实例都看得到", async () => {
     const repo = await boot()
     const notes = await boot({ alongside: repo, directory: NOTES })
-    const ticket = await delegate(repo)
 
-    await repo.call("report", ticket.workerSessionID, { status: "done", message: "改完了" })
-    await drained(repo)
-
-    expect(repo.sentTo(ROUTER)).toHaveLength(1)
-    expect(repo.sentTo(NOTES_ROUTER)).toEqual([])
-    // 另一个工作区的队列也没有替它投一遍。
-    expect(notes.delivered).toEqual([])
+    const mine = await delegate(repo, "repo 里的任务", { project: "superagent-tools-test" })
+    expect(await notes.call("tickets", ROUTER)).toContain(mine.id)
   })
 
-  it("一个工作区暂停、换 Router、占满并发，都不影响另一个", async () => {
+  it("派单按 project 把 worker 建到对应项目里", async () => {
+    const repo = await boot()
+    const notes = await boot({ alongside: repo, directory: NOTES })
+
+    expect(await repo.call("delegate", ROUTER, { request: "整理笔记", project: "superagent-notes" })).toContain(`到 ${NOTES}`)
+    const ticket = repo.tickets()[0]!
+    expect(ticket.project).toBe(NOTES)
+    expect(repo.directoryOf.get(ticket.workerSessionID)).toBe(NOTES)
+    expect(notes.tickets()).toHaveLength(1)
+  })
+
+  it("登记了多个项目、又没说是哪个：不猜，列出已知项目让 Router 判断或问人", async () => {
+    const repo = await boot()
+    await boot({ alongside: repo, directory: NOTES })
+
+    const reply = await repo.call("delegate", ROUTER, { request: "改点东西" })
+    expect(reply).toContain("没有指定项目")
+    expect(reply).toContain("superagent-notes")
+    expect(reply).toContain("superagent-tools-test")
+    expect(repo.tickets()).toEqual([])
+  })
+
+  it("不认识的项目名：拒绝并列出已知项目", async () => {
+    const repo = await boot()
+    const reply = await repo.call("delegate", ROUTER, { request: "改点东西", project: "nope" })
+    expect(reply).toContain("不认识项目「nope」")
+    expect(repo.tickets()).toEqual([])
+  })
+
+  it("projects 列出登记过的项目和进行中的单数", async () => {
+    const repo = await boot()
+    await boot({ alongside: repo, directory: NOTES })
+    await repo.call("delegate", ROUTER, { request: "整理笔记", project: "superagent-notes" })
+
+    const listed = await repo.call("projects", ROUTER)
+    expect(listed).toContain(NOTES)
+    expect(listed).toContain(DIRECTORY)
+    expect(listed).toContain("进行中 1 单")
+  })
+
+  it("别的项目里的 worker 汇报：只叫醒一次 Router", async () => {
+    const repo = await boot()
+    const notes = await boot({ alongside: repo, directory: NOTES })
+    await repo.call("delegate", ROUTER, { request: "整理笔记", project: "superagent-notes" })
+    const ticket = repo.tickets()[0]!
+
+    // worker 的工具调用发生在它所在项目的实例里。
+    await notes.call("report", ticket.workerSessionID, { status: "done", message: "整理完了" })
+    await drained(repo)
+
+    // 两个假宿主共用会话表，但投递记录各记各的：只有当家的那个（repo）的队列投了。
+    expect(repo.sentTo(ROUTER)).toHaveLength(1)
+    expect(notes.delivered.filter((entry) => entry.sessionID === ROUTER)).toEqual([])
+  })
+
+  it("暂停和并发上限是全局的", async () => {
     const repo = await boot({ options: { maxWorkers: 1 } })
     const notes = await boot({ alongside: repo, directory: NOTES, options: { maxWorkers: 1 } })
 
-    await delegate(repo)
-    expect(await repo.call("delegate", ROUTER, { request: "第二件" })).toContain("已达并发上限")
-    expect(await notes.call("delegate", NOTES_ROUTER, { request: "笔记库的事" })).toContain("已派单")
+    await repo.call("delegate", ROUTER, { request: "第一件", project: "superagent-tools-test" })
+    expect(await notes.call("delegate", ROUTER, { request: "第二件", project: "superagent-notes" })).toContain("已达并发上限")
 
     await repo.call("pause", ROUTER, { paused: true })
-    expect(repo.kv["state/paused"]).toBe(true)
-    expect(notes.kv["state/paused"]).toBeUndefined()
-
-    await repo.call("router", ROUTER, { action: "new" })
-    expect(repo.router()!.current).not.toBe(ROUTER)
-    expect(notes.router()).toEqual({ current: NOTES_ROUTER, retired: [] })
+    expect(notes.kv["state/paused"]).toBe(true)
   })
 
-  it("worker 没汇报就停：只有它所在的工作区去催，不会被两边各催一次", async () => {
+  it("worker 没汇报就停：钩子只在它所在的项目触发，只催一次", async () => {
     const repo = await boot()
     const notes = await boot({ alongside: repo, directory: NOTES })
-    const ticket = await delegate(repo)
+    await repo.call("delegate", ROUTER, { request: "整理笔记", project: "superagent-notes" })
+    const ticket = repo.tickets()[0]!
 
-    // 宿主的空闲钩子对每个工作区注册的回调都会触发。
-    await repo.idle(ticket.workerSessionID)
     await notes.idle(ticket.workerSessionID)
     await drained(repo)
 
@@ -2217,122 +2291,56 @@ describe("多个工作区共用宿主的存储", () => {
     expect(repo.ticket(ticket.id).silentStops).toBe(1)
   })
 
-  it("存储里的键都带工作区前缀", async () => {
+  it("当家的项目关掉：另一个项目接手，汇报照样送到", async () => {
     const repo = await boot()
-    await delegate(repo)
-    const keys = Object.keys(repo.raw)
-    expect(keys.length).toBeGreaterThan(0)
-    expect(keys.every((key) => key.startsWith("ws/"))).toBe(true)
+    const notes = await boot({ alongside: repo, directory: NOTES })
+    await repo.call("delegate", ROUTER, { request: "整理笔记", project: "superagent-notes" })
+    const ticket = repo.tickets()[0]!
+
+    await repo.dispose()
+    await notes.call("report", ticket.workerSessionID, { status: "done", message: "整理完了" })
+    await drained(notes)
+
+    expect(notes.sentTo(ROUTER).some((entry) => entry.text.includes("整理完了"))).toBe(true)
+    expect(JSON.parse(await notes.call("health", ROUTER)).global.leader).toBe(NOTES)
   })
 })
 
-describe("认领隔离之前的旧记录", () => {
-  const NOTES = "/tmp/superagent-notes"
-  const OTHER_ROUTER = routerSessionID("/tmp/somewhere-else")
+describe("旧版本留下的东西", () => {
+  const OLD_ROUTER = routerSessionID(DIRECTORY)
 
-  /** 一张旧布局下的工单：键不带前缀。 */
-  const legacyTicket = (id: string, workerSessionID: string, state = "open") => ({
-    id,
-    title: `旧工单${id}`,
-    request: "r",
-    parentSessionID: "ses_some_router",
-    workerSessionID,
-    state,
-    createdAt: 1,
-    updatedAt: 1,
+  it("这个项目以前的 Router：标成已停用，在里面调调度工具会被指到现在的 Router", async () => {
+    const host = await boot({ presetSessions: { [OLD_ROUTER]: DIRECTORY } })
+
+    expect(host.router()).toEqual({ current: ROUTER, retired: [OLD_ROUTER] })
+    expect(host.updates).toContainEqual({ sessionID: OLD_ROUTER, title: "⚡ Super Router（已停用）" })
+    const reply = await host.call("delegate", OLD_ROUTER, { request: "改点东西" })
+    expect(reply).toContain("已经不是 Router")
+    expect(reply).toContain(ROUTER)
   })
 
-  /** 旧存储：两个工作区的工单混在一起，还有一个指向别处 Router 的指针。 */
-  const LEGACY = {
-    "ticket/T-here": legacyTicket("T-here", "ses_w_here"),
-    "ticket/T-notes": legacyTicket("T-notes", "ses_w_notes"),
-    "ticket/T-gone": legacyTicket("T-gone", "ses_w_deleted"),
-    "effect/tell-T-here-1": {
-      id: "tell-T-here-1",
-      kind: "wake",
-      sessionID: "ses_w_here",
-      text: "旧的补话",
-      ticketID: "T-here",
-      createdAt: 1,
-      attempts: 0,
-      nextAt: 1,
-    },
-    "effect/tell-T-notes-1": {
-      id: "tell-T-notes-1",
-      kind: "wake",
-      sessionID: "ses_w_notes",
-      text: "别人的补话",
-      ticketID: "T-notes",
-      createdAt: 1,
-      attempts: 0,
-      nextAt: 1,
-    },
-    "state/router": { current: OTHER_ROUTER, retired: [] },
-  }
-
-  /** 启动前这些会话已经存在，各在各的目录里。 */
-  const seed = (host: { directoryOf: Map<string, string>; sessions: Map<string, string> }): void => {
-    for (const [id, dir] of [
-      ["ses_w_here", "/tmp/superagent-tools-test"],
-      ["ses_w_notes", NOTES],
-      [OTHER_ROUTER, "/tmp/somewhere-else"],
-    ] as const) {
-      host.sessions.set(id, "prj_x")
-      host.directoryOf.set(id, dir)
-    }
-  }
-
-  /** 先起一个只为了拿到可共用的会话表，再带着旧数据启动真正要测的那个。 */
-  async function bootWithLegacy(directory?: string): Promise<Host> {
-    const carrier = await boot({ directory: "/tmp/superagent-carrier" })
-    seed(carrier)
-    Object.assign(carrier.raw, structuredClone(LEGACY))
-    return boot({ alongside: carrier, ...(directory ? { directory } : {}) })
-  }
-
-  it("worker 在本工作区的工单和它的排队消息被认领过来；别人的、认不出主人的留在原处", async () => {
-    const host = await bootWithLegacy()
-
-    expect(host.tickets().map((ticket) => ticket.id)).toEqual(["T-here"])
-    expect(host.raw["ticket/T-here"]).toBeUndefined()
-    expect(host.raw["ticket/T-notes"]).toBeDefined()
-    expect(host.raw["ticket/T-gone"]).toBeDefined()
-    expect(host.raw["effect/tell-T-notes-1"]).toBeDefined()
-    // 认领过来的那条补话照常被队列投出去了。
-    await drained(host)
-    expect(host.sentTo("ses_w_here").map((entry) => entry.text)).toContain("旧的补话")
-    expect(host.sentTo("ses_w_notes")).toEqual([])
-  })
-
-  it("另一个工作区认领它自己的那一张", async () => {
-    const notes = await bootWithLegacy(NOTES)
-    expect(notes.tickets().map((ticket) => ticket.id)).toEqual(["T-notes"])
-    expect(notes.raw["ticket/T-here"]).toBeDefined()
-  })
-
-  it("旧的 Router 指针不认领：用自己派生的 Router，别处的那个会话没被碰", async () => {
-    const host = await bootWithLegacy()
+  it("没有旧 Router 的项目：什么都不动", async () => {
+    const host = await boot()
     expect(host.router()).toEqual({ current: ROUTER, retired: [] })
-    expect(host.moves).toEqual([])
-    // 旧指针直接删掉：留着的话，任何地方加载到旧版本插件都会顺着它把那个会话搬走。
-    expect(host.raw["state/router"]).toBeUndefined()
-    expect(host.directoryOf.get(OTHER_ROUTER)).toBe("/tmp/somewhere-else")
-    expect(host.updates.filter((entry) => entry.sessionID === OTHER_ROUTER)).toEqual([])
   })
 
-  it("只认领一次：之后再出现的旧记录不会被搬", async () => {
-    const first = await bootWithLegacy()
-    first.raw["ticket/T-late"] = legacyTicket("T-late", "ses_w_here")
-    const second = await boot({ restartOf: first })
-    expect(second.tickets().map((ticket) => ticket.id)).toEqual(["T-here"])
-    expect(second.raw["ticket/T-late"]).toBeDefined()
+  it("旧布局的工单（不带前缀的、按项目前缀的）不会冒出来，也不会被恢复", async () => {
+    const legacy = {
+      "ticket/T-old": { id: "T-old", title: "很久以前", state: "open", workerSessionID: "ses_old", parentSessionID: "x", request: "r", createdAt: 1, updatedAt: 1 },
+      "ws/abcdef123456/ticket/T-ws": { id: "T-ws", title: "按项目存的", state: "open", workerSessionID: "ses_ws", parentSessionID: "x", request: "r", createdAt: 1, updatedAt: 1 },
+    }
+    const host = await boot({ legacy })
+    expect(host.tickets()).toEqual([])
+    expect(await host.call("tickets", ROUTER)).not.toContain("T-old")
+    expect(host.delivered.filter((entry) => entry.sessionID === "ses_old" || entry.sessionID === "ses_ws")).toEqual([])
   })
 
-  it("以前暂停过就接着暂停", async () => {
-    const carrier = await boot({ directory: "/tmp/superagent-carrier" })
-    carrier.raw["state/paused"] = true
-    const host = await boot({ alongside: carrier })
-    expect(host.kv["state/paused"]).toBe(true)
+  it("存储里新写的键都在 ws/global/ 下", async () => {
+    const host = await boot()
+    await delegate(host)
+    const keys = Object.keys(host.raw)
+    expect(keys.length).toBeGreaterThan(0)
+    expect(keys.every((key) => key.startsWith("ws/global/"))).toBe(true)
   })
 })
 
@@ -2358,11 +2366,13 @@ describe("交给宿主的规则表不被宿主改坏", () => {
     const first = await boot({ appendToAgentRules: GLOBAL })
     const second = await boot({ alongside: first, directory: "/tmp/superagent-notes", appendToAgentRules: GLOBAL })
 
-    await second.call("router", routerSessionID("/tmp/superagent-notes"), { action: "new" })
+    await second.call("router", ROUTER, { action: "new" })
     const fresh = second.router()!.current
     expect(count(second.permissionsOf.get(fresh)!)).toBe(1)
 
-    const ticket = await delegate(first)
+    // Router 已经换成 fresh；登记了两个项目，要说清是哪个。
+    expect(await first.call("delegate", fresh, { request: "改点东西", project: "superagent-tools-test" })).toContain("已派单")
+    const ticket = first.tickets()[0]!
     expect(count(first.permissionsOf.get(ticket.workerSessionID)!)).toBe(1)
   })
 })

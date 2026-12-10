@@ -22,6 +22,12 @@ const DEFAULT_INTERVAL_MS = 2_000
  */
 const kicks = new WeakMap<object, () => void>()
 
+/**
+ * 全局队列的提前触发入口。全局只有一个队列（当家的实例起的，见 host/global.ts），
+ * 而别的项目的实例排队时手上的存储对象不是同一个，按存储对象找不到它。
+ */
+let globalKick: (() => void) | undefined
+
 function describeError(error: unknown): string {
   if (error instanceof Error) return error.message
   return String(error)
@@ -33,14 +39,14 @@ function describeError(error: unknown): string {
  */
 export async function enqueue(kv: KV, effect: Effect): Promise<void> {
   await saveEffect(kv, effect)
-  kicks.get(kv)?.()
+  ;(kicks.get(kv) ?? globalKick)?.()
 }
 
 /**
  * 起后台循环：默认每 2 秒排空一次，启动时立刻跑一轮。
  * 返回停止函数。
  */
-export function startQueue(ctx: Ctx, options?: { readonly intervalMs?: number }): () => void {
+export function startQueue(ctx: Ctx, options?: { readonly intervalMs?: number; readonly global?: boolean }): () => void {
   const intervalMs = options?.intervalMs ?? DEFAULT_INTERVAL_MS
 
   let running = false
@@ -146,6 +152,7 @@ export function startQueue(ctx: Ctx, options?: { readonly intervalMs?: number })
   }
 
   kicks.set(ctx.storage, schedule)
+  if (options?.global) globalKick = schedule
 
   const timer = setInterval(() => {
     void runRound()
@@ -157,6 +164,7 @@ export function startQueue(ctx: Ctx, options?: { readonly intervalMs?: number })
   return () => {
     stopped = true
     if (kicks.get(ctx.storage) === schedule) kicks.delete(ctx.storage)
+    if (globalKick === schedule) globalKick = undefined
     clearInterval(timer)
   }
 }

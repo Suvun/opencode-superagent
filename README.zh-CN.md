@@ -17,35 +17,34 @@
 
 ## 安装
 
-还没发到 npm。建议**按项目装**：写在要用它的项目自己的 `opencode.json` 里。
-它会在每个装了它的目录里建一个 Router 会话、起一个本地端口，装进全局配置等于每个项目都有一份；
-也因此 `opencode plugin list` 只在这些项目里列出它。两种装法：
+还没发到 npm。**装进全局配置**（`~/.config/opencode/opencode.json`），只装一次：
 
 ```jsonc
-// 项目的 opencode.json：从 git 装（推荐）
+// 全局配置：从 git 装
 { "plugins": ["github:starCarlos/opencode-superagent#main"] }
-
-// 本地开发：指向仓库根目录
-{ "plugins": ["./"] }
 ```
 
-`opencode plugin add github:starCarlos/opencode-superagent` 也能装，但它写进的是全局配置。
+或者 `opencode plugin add github:starCarlos/opencode-superagent`，它写进的就是全局配置。
+要侧栏面板和 worker 自动标已读，得按「包」装，见「侧栏面板」。
+
+全局装是必需的，不是推荐：Router 住在家目录里，它的工具由家目录那份插件实例提供，只装在某个项目里的话，
+Router 会话里就没有调度工具。也不要在项目的 `opencode.json` 里再装一份：同名插件会以项目里那份为准，
+那个项目里跑的就是另一个版本。
 
 ## 怎么用
 
-1. 有一个标题为 **⚡ Super Router** 的会话（第一次启动时 id 由目录哈希派生），点进去说话。
-   找不到它、或者想换一个：在这个项目的任意会话里敲 `/super-router new` 新建，
-   或者自己开一个会话敲 `/super-router here` 把它设为 Router。详见下面「Router 可以新建和更换」。
-   它只属于装了这个插件的项目：在 OpenCode 里要打开这个项目的目录才看得到，别的项目里没有。
-   宿主按项目 id 列会话，而项目 id 取自仓库的**根提交**。Router 的 id 固定、建好就一直复用，
-   所以它建出来之后根提交被改写过（rebase、后补 `git init`）的话，会一直挂在旧项目下——
-   会话还在、消息照收，但侧栏和 `opencode session list` 里都没有它。插件现在每次启动会检查并把它
-   归回当前项目（`session.move`，**未在真实宿主验证**）；挪不动时日志里会给出它的 id，
-   可以直接打开：`opencode run -s <id> --agent super-router`
-2. 它把你的原话 `delegate` 出去，worker 在自己的会话里干活（顶层会话，不挂在 Router 下面，原因见后文）
-3. worker 用 `report` 汇报，Router 转述给你
+全局只有一个 Router，像 dsh-world 的「家会话」：它住在固定的家目录里（默认 `~/.local/share/opencode-superagent`，
+可以用 `home` 选项改），不属于任何项目。你所有项目的事都跟它说，它把 worker 派到对应的项目里干活。
 
-Router 会话的 id 由工作区目录哈希派生（`ses_superagent_router_<hash>`），有就复用、没有就建。
+1. 打开家目录（OpenCode 里打开 `~/.local/share/opencode-superagent`），里面有一个标题为 **⚡ Super Router** 的会话，点进去说话。
+   第一次启动时插件自动建它（id 由家目录哈希派生）。想换一个：在任意会话里敲 `/super-router new` 新建，
+   或者自己开一个会话敲 `/super-router here` 把它设为 Router。详见下面「Router 可以新建和更换」。
+   它被挪进了别的项目的话，插件启动时会挪回家目录。
+2. 说清是哪个项目的事。它把你的原话 `delegate` 出去，worker 建在那个项目的目录里、在自己的会话里干活
+   （顶层会话，不挂在 Router 下面，原因见后文）。
+   Router 认得你在 OpenCode 里打开过的项目（`superagent_projects` 列出），按名字或绝对路径都行；
+   你没说、上下文也看不出来时，它会先问你是哪个项目。
+3. worker 用 `report` 汇报，Router 转述给你
 
 ## 配置
 
@@ -79,7 +78,8 @@ Router 会话的 id 由工作区目录哈希派生（`ses_superagent_router_<has
 | `failoverCooldownMinutes` | 10 | 失败的提供商冷却多久，期间新会话和切换都跳过它 |
 | `maxWorkers` | 4 | 同时最多几个任务在跑；满了 `delegate` 会拒绝并列出占用者 |
 | `reportLimit` | 1200 | 汇报投给 Router 时的正文上限，超出截断，全文留在工单里 |
-| `port` | 7419 | 本地 HTTP 服务端口（事件入口 + 面板）；`0` 表示不起 |
+| `home` | `~/.local/share/opencode-superagent` | 家目录：Router 和 Watchdog 住在这里，不算项目 |
+| `port` | 7419 | 本地 HTTP 服务端口（事件入口 + 面板），全局一个；`0` 表示不起 |
 | `host` | `127.0.0.1` | 监听地址。**默认只听本机**，改成 `0.0.0.0` 前先想清楚 |
 | `allowedSenders` | 不限制 | 事件入口放行哪些发件人，写法 `"来源:发件人"` 或 `"来源:*"`。空数组 = 谁都不放行；类型写错按空名单处理。见「事件入口」 |
 | `watchdogModel` | 宿主默认 | Watchdog 会话用的模型。它只读轨迹、催一句，便宜模型够用。可以写成数组 |
@@ -93,7 +93,8 @@ Router 会话的 id 由工作区目录哈希派生（`ses_superagent_router_<has
 
 | 工具 | 谁用 | 做什么 |
 |---|---|---|
-| `superagent_delegate` | Router | 派单，立刻返回，不等待。`request` 放用户原话，外部事件传 `trigger_id`，可选 `note` |
+| `superagent_delegate` | Router | 派单，立刻返回，不等待。`request` 放用户原话，外部事件传 `trigger_id`，`project` 指定项目，可选 `note` |
+| `superagent_projects` | 都能用 | 列出已知项目（在 OpenCode 里打开过的），最近用过的在前，附进行中的单数 |
 | `superagent_tickets` | 都能用 | 列出工单 |
 | `superagent_ticket_detail` | 都能用 | 单个工单全文，含汇报原文和投递过的输入 |
 | `superagent_stop_ticket` | Router | 终止工单并中断 worker，如实说明有没有真打断 |
@@ -122,7 +123,7 @@ Watchdog 会话也按 id 认：它能用 `tell` / `stop_ticket` / `retry_dead` �
 原因是桌面端主进程只读**已安装包**的 `./gui-experimental` 导出。
 
 ```sh
-pnpm run install:gui   # 构建面板产物 → pnpm pack → 把 opencode.json 指向 tarball
+pnpm run install:gui   # 构建面板产物 → pnpm pack → 把全局 opencode.json 里本插件那项指向 tarball（保留 options 和别的插件，先备份）
 # 然后重启 OpenCode 应用（不是只重启对话）
 ```
 
@@ -210,7 +211,7 @@ Router 自己判断：说的是已有工单那件事，就 `tell` 过去；是�
 **模型失败自动切换。**
 宿主遇到连不上、超时、限流、5xx 会**无限重试同一个模型**，不报失败。worker、Router、Watchdog 用的是同一家提供商的话，
 它一坏三者一起卡住，也就没人能把「卡住了」告诉你。所以插件挂在宿主的 `retry` 钩子上：
-本工作区的 worker / Router / Watchdog 在同一模型上连续失败 `failoverAttempts` 次（限流第一次），
+worker / Router / Watchdog 在同一模型上连续失败 `failoverAttempts` 次（限流第一次），
 就 `switchModel` 到候选列表里下一个**不同提供商**、且不在冷却的模型，并让宿主立刻重试；失败的那家冷却
 `failoverCooldownMinutes` 分钟，期间新派的单也跳过它。鉴权失败、请求本身有错不换（换了也救不了，该让人知道）。
 候选都用不了时不动宿主的重试，交给 Watchdog 的 `retrying` 信号。用户自己开的会话不碰。
@@ -254,14 +255,16 @@ Router / Watchdog 的权限规则里有 `shell`/`edit`/`subagent` 等 deny，但
 启动时扫描 `open` 状态的工单：worker 会话还在就投一条「进程重启过，接着做」；会话没了就标 failed。
 `attention`（等人拍板）的不恢复——自动唤醒等于替人做了决定。
 
-**每个工作区的数据是隔开的。**
-宿主给插件的存储是**整个插件一份**，而 `setup` 是每个打开的目录各跑一遍。所以插件自己给所有键加了一个由目录派生的前缀
-（`src/host/scope.ts`）：工单、投递队列、回执、「谁是 Router」、暂停状态都是每个工作区各一份。
-不隔开的后果实际发生过：两个工作区的面板显示同一批工单；各起一套队列、恢复扫描、空闲钩子和 Watchdog 作用在同一批工单上；
-后加载的目录从存储里读到别人的 Router，把它当成自己的并「归回当前项目」——一个用了一天的 Router 会话被搬进了另一个项目。
-隔离之前写下的记录混在不带前缀的键下：每个工作区第一次启动时把 worker 会话在自己目录里的工单（和它们的排队消息）认领过来，
-认不出主人的留在原处不再读。旧的 Router 指针不认领，各工作区从自己派生的 Router 重新开始。
-**未在真实宿主验证**（假宿主上测了多工作区共用存储的情形）。已知认领不到的：旧版本按工单隔离工作目录时派出的工单（它的会话目录不是工作区目录）。
+**全局一个调度者。**
+宿主为每个打开的项目各跑一遍 `setup`，但这些实例共用同一份插件模块（真机验证过，见 [docs/api-notes.md](docs/api-notes.md)）。
+所以用模块级状态选出一个「当家」的实例，由它管只能有一份的东西：Router 会话、投递队列、重启恢复、Watchdog、状态监听、HTTP 服务。
+当家的项目被关掉，还开着的项目接手（`src/host/global.ts`）。为什么不是每个实例都跑一份：事件订阅是全局的，
+每个实例都收到所有项目的执行事件；队列和 Watchdog 作用在同一份存储上，跑几份就投几遍、催几遍。
+钩子（空闲、模型重试、工具闸）是按项目触发的，每个实例都装，各管各项目里的会话。
+
+工单、队列、回执、「谁是 Router」、暂停状态、并发上限都是全局一份，记在存储的 `ws/global/` 前缀下（`src/host/scope.ts`）。
+**旧数据不迁移**：以前按项目分开存的工单（`ws/<目录哈希>/` 下）和更早不带前缀的记录都留在原处，不会冒出来，也不会被恢复。
+各项目以前的 Router 会话还在：插件加载那个项目时把它标成「已停用」，在里面调调度工具会被指到现在的 Router。
 
 **Router 结构上不能动手。**
 `shell` / `edit` / `execute` / `subagent` 四个权限动作直接 deny，不是靠提示词劝。
@@ -376,8 +379,8 @@ Watchdog 和 Router 一样 deny `shell` / `edit` / `execute` / `subagent`，只�
 对 `done`/`failed` 的工单 `tell`，工单重新打开，worker 在原来的会话里接着做，之前的上下文还在。
 `stopped` 不行——那是人的决定，要接着做得重新派单。续跑**不检查并发上限**。
 
-**工作目录：所有 worker 共用一个工作区。**
-所有 worker 在同一个工作区里干活。提示词明确禁止切分支、`git stash`/`reset`/`checkout`
+**工作目录：同一个项目里的 worker 共用一个检出。**
+worker 建在派单时指定的项目目录里，同一个项目的 worker 在同一个检出里干活。提示词明确禁止切分支、`git stash`/`reset`/`checkout`
 掉别人的改动，只改和自己任务有关的文件、只 `add` 自己的文件——同一个检出里切分支会互相踩。
 worker 之间的隔离是**上下文**隔离（每张工单一个独立会话），不是文件系统隔离。
 

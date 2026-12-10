@@ -58,6 +58,8 @@ export interface Ticket {
   readonly parentSessionID: string
   /** 干活的会话 */
   readonly workerSessionID: string
+  /** worker 在哪个项目目录里干活。全局 Router 之前建的工单没有这一项。 */
+  readonly project?: string
   readonly state: TicketState
   readonly createdAt: number
   readonly updatedAt: number

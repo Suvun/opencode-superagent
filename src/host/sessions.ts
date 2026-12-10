@@ -43,6 +43,8 @@ export interface WorkerSpec {
    * 工单号。会写进会话 metadata，桌面端靠它认出这是 worker，变空闲时自动标已读（见 core/viewed.ts）。
    */
   readonly ticketID?: string
+  /** 在哪个项目目录里干活。Router 是全局的，worker 建在派单时指定的项目里；不给就是当前实例的项目。 */
+  readonly directory?: string
 }
 
 /**
@@ -55,6 +57,7 @@ export async function spawnWorker(ctx: Ctx, spec: WorkerSpec): Promise<string> {
     ...(spec.agent ? { agent: spec.agent as never } : {}),
     ...(spec.model ? { model: spec.model as never } : {}),
     ...(spec.ticketID ? { metadata: workerMetadata(spec.ticketID) as never } : {}),
+    ...(spec.directory ? { location: { directory: spec.directory } as never } : {}),
     permissions: cloneRules(WORKER_PERMISSIONS) as never,
   })
   const workerSessionID = created.id as string

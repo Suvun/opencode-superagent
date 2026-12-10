@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 
 import { openTicket } from "../src/core/tickets.js"
-import { scopedStorage, workspaceScope } from "../src/host/scope.js"
+import { scopedStorage } from "../src/host/scope.js"
 import { listTickets, saveTicket, type KV } from "../src/host/store.js"
 
 /** 一个会分页的内存存储：每页最多 `pageSize` 条，像真实宿主那样给出下一页的游标。 */
@@ -29,14 +29,6 @@ function memory(pageSize = 1_000): { kv: KV; data: Map<string, unknown> } {
   }
   return { kv, data }
 }
-
-describe("workspaceScope", () => {
-  it("同一个目录每次都一样，不同目录不一样", () => {
-    expect(workspaceScope("/a/b")).toBe(workspaceScope("/a/b"))
-    expect(workspaceScope("/a/b")).not.toBe(workspaceScope("/a/c"))
-    expect(workspaceScope("/a/b")).toMatch(/^[0-9a-f]{12}$/)
-  })
-})
 
 describe("scopedStorage", () => {
   it("读写都落在自己的前缀下，上层看到的键不带前缀", async () => {

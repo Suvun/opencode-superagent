@@ -1,12 +1,18 @@
 /**
  * The Router session.
  *
- * 第一次启动时用一个由工作区派生的固定 id（和 DSH 的 `masterId = orchestrator-${key(stateDir)}`
+ * 全局只有一个 Router，住在固定的「家」目录里（默认 `~/.local/share/opencode-superagent`），
+ * 不属于任何项目，像 dsh-world 的家会话。worker 由它派到各个项目里干活。
+ *
+ * 第一次启动时用一个由家目录派生的固定 id（和 DSH 的 `masterId = orchestrator-${key(stateDir)}`
  * 同一个思路：不需要登记就知道该找谁）。之后「谁是 Router」是存储里的一个指针，可以换：
  * 新建一个（`createRouter`），或者接管一个已有的会话（`adoptRouter`），再用 `replaceRouter`
  * 把指针和在途的消息一起挪过去。指针丢了就退回派生 id，所以最坏情况和以前一样。
  */
 import { createHash } from "node:crypto"
+import { mkdirSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
 
 import { newEffect, effectID } from "../core/effects.js"
 import { handoffNote, switchRouter } from "../core/routing.js"
@@ -37,6 +43,11 @@ export const ROUTER_PERMISSIONS_KEY = "state/router-permissions"
 /** 被换下来的 Router 改成这个标题，免得界面里有两个一模一样的。 */
 export const RETIRED_ROUTER_TITLE = "⚡ Super Router（已停用）"
 
+/** 默认的家目录。可以用插件选项 `home` 改。 */
+export function defaultHome(): string {
+  return join(homedir(), ".local", "share", "opencode-superagent")
+}
+
 export function routerSessionID(directory: string): string {
   const digest = createHash("sha1").update(directory).digest("hex").slice(0, 12)
   return `ses_superagent_router_${digest}`
@@ -53,39 +64,40 @@ export function routerSessionID(directory: string): string {
 const ROUTER_PERMISSIONS = [...DISPATCHER_PERMISSIONS]
 
 /**
- * 把 Router 会话归回当前项目。
+ * Router 不在家目录里就挪回去。
  *
- * 宿主按**项目 id** 给会话分组，侧栏和 `session list` 只列当前项目的会话；而项目 id 取自
- * 仓库的根提交。Router 的 id 是固定的、建好就一直复用，所以只要它建出来之后项目 id 变过
- * （改写了根提交的 rebase、后补的 `git init`），它就永远挂在旧项目下：会话还在、消息照收，
- * 但界面里哪儿都找不到它。之后建的 worker 归在新项目下，所以它们看得到、Router 看不到。
- *
- * 这里在每次启动时比一下，不一致就 `move` 回当前目录让宿主重新归档。尽力而为：
- * 挪不动只记日志并给出手动办法，不拖垮插件——Router 本身照常工作，只是不好找。
+ * 用户可能把它挪进了某个项目，或者它是旧版本在项目里建的。不挪的话它挂在那个项目下，
+ * 只有打开那个项目时侧栏里才看得到。尽力而为：挪不动只记日志，Router 本身照常工作。
  */
-async function rehomeRouter(ctx: Ctx, id: string, existing: unknown): Promise<void> {
-  const want = (ctx.location as { project?: { id?: unknown } }).project?.id
-  const have = (existing as { projectID?: unknown }).projectID
-  if (typeof want !== "string" || typeof have !== "string" || want === have) return
-
+async function rehomeRouter(ctx: Ctx, id: string, existing: unknown, home: string): Promise<void> {
+  const have = (existing as { location?: { directory?: unknown } }).location?.directory
+  if (typeof have !== "string" || have === home) return
   try {
-    await ctx.session.move({ sessionID: id as never, directory: ctx.location.directory as never })
-    const after = (await ctx.session.get({ sessionID: id as never })) as { projectID?: unknown }
-    if (after.projectID === want) {
-      console.log(`[superagent] ${ROUTER_TITLE} 原先挂在旧项目 ${have} 下，已归回当前项目，现在会出现在会话列表里`)
-      return
-    }
+    await ctx.session.move({ sessionID: id as never, directory: home as never })
   } catch (error) {
-    console.error(`[superagent] 没能把 ${ROUTER_TITLE} 归回当前项目：`, error instanceof Error ? error.message : String(error))
-  }
-  console.error(
-    `[superagent] ${ROUTER_TITLE}（${id}）仍挂在旧项目 ${have} 下，会话列表里看不到它。` +
+    console.error(
+      `[superagent] 没能把 ${ROUTER_TITLE} 挪回家目录 ${home}：`,
+      error instanceof Error ? error.message : String(error),
       `可以直接按 id 打开：opencode run -s ${id} --agent ${ROUTER_AGENT_ID}`,
-  )
+    )
+  }
 }
 
 export interface EnsureRouterOptions {
   readonly model?: ModelRef
+  /** 家目录，Router 建在这里。不给就用默认的。 */
+  readonly home?: string
+}
+
+const homeOf = (options: EnsureRouterOptions): string => options.home ?? defaultHome()
+
+/** 建会话前先把家目录建出来：宿主给不存在的目录建会话会怎样没验证过，不赌。 */
+function ensureHomeDirectory(home: string): void {
+  try {
+    mkdirSync(home, { recursive: true })
+  } catch (error) {
+    console.error(`[superagent] 建不了家目录 ${home}：`, error instanceof Error ? error.message : String(error))
+  }
 }
 
 /**
@@ -98,7 +110,9 @@ export interface EnsureRouterOptions {
 export async function ensureRouter(ctx: Ctx, options: EnsureRouterOptions = {}): Promise<string> {
   const model = options.model
   const record = await getRouterRecord(ctx.storage).catch(() => undefined)
-  const derived = routerSessionID(ctx.location.directory)
+  const home = homeOf(options)
+  const derived = routerSessionID(home)
+  ensureHomeDirectory(home)
 
   const tend = async (id: string): Promise<boolean> => {
     try {
@@ -108,7 +122,7 @@ export async function ensureRouter(ctx: Ctx, options: EnsureRouterOptions = {}):
       }
       // The UI can pick the default agent for a session it opens; put ours back.
       await ctx.session.switchAgent({ sessionID: id as never, agent: ROUTER_AGENT_ID as never }).catch(() => {})
-      await rehomeRouter(ctx, id, existing).catch(() => {})
+      await rehomeRouter(ctx, id, existing, home).catch(() => {})
       // 旧版本建的 Router 身上只有 deny，读个文件都要问人：补上只读的放行。失败不影响它继续当 Router。
       // 结果落盘，health 里看得到：插件的日志在真实宿主上不落盘，出了问题没处查。
       const result = await refreshDispatcherPermissions(ctx, id, existing).catch((error: unknown) => ({
@@ -142,6 +156,7 @@ export async function ensureRouter(ctx: Ctx, options: EnsureRouterOptions = {}):
         id: derived as never,
         title: ROUTER_TITLE,
         agent: ROUTER_AGENT_ID as never,
+        location: { directory: home } as never,
         permissions: cloneRules(ROUTER_PERMISSIONS) as never,
         ...(model ? { model: model as never } : {}),
       })
@@ -159,13 +174,40 @@ export async function ensureRouter(ctx: Ctx, options: EnsureRouterOptions = {}):
 
 /** 建一个全新的 Router 会话，id 由宿主生成（派生 id 只有一个，已经被用掉了）。只建不切换。 */
 export async function createRouter(ctx: Ctx, options: EnsureRouterOptions = {}): Promise<string> {
+  const home = homeOf(options)
+  ensureHomeDirectory(home)
   const created = await ctx.session.create({
     title: ROUTER_TITLE,
     agent: ROUTER_AGENT_ID as never,
+    location: { directory: home } as never,
     permissions: cloneRules(ROUTER_PERMISSIONS) as never,
     ...(options.model ? { model: options.model as never } : {}),
   })
   return created.id as string
+}
+
+/**
+ * 旧版本每个项目一个 Router，id 由项目目录派生。改成全局一个之后，这些会话还在各自的项目里：
+ * 标成已停用并记进「换下来的 Router」，有人在里面调调度工具时会被指到现在的 Router。
+ * 会话本身不删，历史还在。每个项目的实例加载时检查自己目录派生的那一个。
+ */
+export async function retireProjectRouter(ctx: Ctx, directory: string, home: string): Promise<boolean> {
+  if (directory === home) return false
+  const legacy = routerSessionID(directory)
+  const record = await getRouterRecord(ctx.storage)
+  if (record?.current === legacy || record?.retired.includes(legacy)) return false
+  try {
+    await ctx.session.get({ sessionID: legacy as never })
+  } catch {
+    return false
+  }
+  await ctx.session.update({ sessionID: legacy as never, title: RETIRED_ROUTER_TITLE }).catch(() => {})
+  // 指针可能还没有（全局 Router 还没建好）：只记换下来的，current 先留空，ensureRouter 会补上。
+  await saveRouterRecord(ctx.storage, {
+    current: record?.current ?? "",
+    retired: [...(record?.retired ?? []), legacy],
+  })
+  return true
 }
 
 export type AdoptRefusal = "missing" | "worker" | "watchdog"

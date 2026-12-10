@@ -126,6 +126,12 @@
       修法：`ensureRouter` 每次启动比一下项目 id，不一致就 `session.move` 回当前目录（假宿主测试覆盖）。
       **没验证的是**：对同一个目录 `move` 会不会让宿主重新归档项目 id。不会的话日志会提示，
       退路不用删会话了：`/super-router new` 新建一个（归在当前项目下，列表里看得到），旧的停用但保留。
+- [x] **全局一个 Router，替代每个项目各一个**（2026-12-10，参照 dsh-world 的家会话）。每个项目各一个 Router 是设计问题：
+      人要记住去哪个项目找哪个 Router，跨项目的事没人统筹。现在 Router 和 Watchdog 住在家目录 `~/.local/share/opencode-superagent`，
+      `delegate` 带 `project`，worker 建在那个项目里；工单、队列、暂停、并发上限全局一份（`ws/global/`），端口固定 7419。
+      真机探针先确认了可行性（见 docs/api-notes.md）：跨项目建会话、`prompt`、`synthetic` 都能用；事件订阅是全局的，钩子按项目触发。
+      所以用模块级状态选一个当家的实例跑只能有一份的东西（`src/host/global.ts`），钩子每个实例都装。
+      旧数据不迁移；各项目以前的 Router 标成已停用。必须全局安装。下面「存储按工作区隔开」那条的按项目前缀和认领已经拿掉。
 - [x] **存储按工作区隔开**（2026-12-09，真实宿主实测第一步就撞出来的，修复未在真实宿主验证）。
       宿主的 `ctx.storage` 是整个插件一份、不分工作区；而端口和 Router 的派生 id 是按目录算的，存储是漏掉的那块。
       现象：加载一个测试目录，本仓库的 Router 会话 `ses_superagent_router_9d59c7e618af` 被 `session.move` 搬了过去；

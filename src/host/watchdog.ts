@@ -37,6 +37,8 @@ export interface WatchdogOptions {
   /** 建 Watchdog 会话时用的模型。给函数的话每次建会话时现取（模型失败切换会让首选变化）。 */
   readonly model?: ModelRef | (() => ModelRef | undefined)
   readonly cooldownMs?: number
+  /** 家目录：Watchdog 会话和 Router 一样住在这里，不属于任何项目。不给就建在当前实例的项目里。 */
+  readonly home?: string
 }
 
 export type TickOutcome =
@@ -61,7 +63,7 @@ export async function currentSignals(ctx: Ctx, options: WatchdogOptions, now: nu
  * 不用派生的固定 id：固定 id 的会话建好就一直复用，仓库根提交被改写之后它会挂在旧项目下，
  * 界面里找不到（Router 踩过这个坑）。宿主给的 id，丢了就重建一个，新建的总归在当前项目下。
  */
-async function ensureWatchdogSession(ctx: Ctx, stored: string | undefined, model?: ModelRef): Promise<string> {
+async function ensureWatchdogSession(ctx: Ctx, stored: string | undefined, model?: ModelRef, home?: string): Promise<string> {
   if (stored) {
     try {
       await ctx.session.get({ sessionID: stored as never })
@@ -73,6 +75,7 @@ async function ensureWatchdogSession(ctx: Ctx, stored: string | undefined, model
   const created = await ctx.session.create({
     title: WATCHDOG_TITLE,
     agent: WATCHDOG_AGENT_ID as never,
+    ...(home ? { location: { directory: home } as never } : {}),
     permissions: cloneRules(WATCHDOG_PERMISSIONS) as never,
     ...(model ? { model: model as never } : {}),
   })
@@ -94,7 +97,7 @@ export async function watchdogTick(ctx: Ctx, options: WatchdogOptions, now = Dat
   }
 
   const model = typeof options.model === "function" ? options.model() : options.model
-  const sessionID = await ensureWatchdogSession(ctx, record.sessionID, model)
+  const sessionID = await ensureWatchdogSession(ctx, record.sessionID, model, options.home)
   // 会话先记下来：就算下面入队失败，下次也不会再建一个。
   if (sessionID !== record.sessionID) await saveWatchdogRecord(ctx.storage, { ...record, sessionID })
 

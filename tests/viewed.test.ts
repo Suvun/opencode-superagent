@@ -67,7 +67,7 @@ function fakeClient(sessions: Record<string, { metadata?: unknown; time: { idle?
       },
     },
   }
-  return { client, views, ready, idle: (sessionID: string) => push?.({ type: "session.idle", data: { sessionID } }) }
+  return { client, views, ready, idle: (sessionID: string) => push?.({ type: "session.execution.succeeded", data: { sessionID } }) }
 }
 
 describe("桌面端：worker 变空闲就标已读", () => {
