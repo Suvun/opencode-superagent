@@ -24,8 +24,14 @@ Not yet published to npm. **Install it in the global config** (`~/.config/openco
 { "plugins": ["github:starCarlos/opencode-superagent#main"] }
 ```
 
-Or `opencode plugin add github:starCarlos/opencode-superagent`, which writes to the global config.
-For the sidebar panel and auto-marking workers as read, install it as a package; see "Sidebar panel".
+Or from the command line, which writes to the global config:
+
+```sh
+opencode plugin add github:starCarlos/opencode-superagent#main
+```
+
+Then **restart the OpenCode app** (not just the conversation). A Git install is complete: the Router button in the title bar, `/router`,
+the sidebar panel and auto-marking workers as read are all included, with no build step on your side. With `#main`, `opencode plugin update` picks up new versions.
 
 Global install is required, not just recommended: the Router lives in its home directory, and its tools come from the plugin instance loaded there.
 If the plugin is only installed in some project, the Router session has no dispatch tools. Also don't install a second copy in a project's `opencode.json`:
@@ -36,7 +42,7 @@ a plugin with the same name in the project config wins, so that project would ru
 There is one Router for everything, like dsh-world's "home session": it lives in a fixed home directory (default `~/.local/share/opencode-superagent`,
 configurable with the `home` option) that is not any project. You tell it about work in all your projects, and it dispatches workers into the right one.
 
-1. You can reach it from any project (desktop app, when installed as a package):
+1. You can reach it from any project (desktop app):
    - Click **⚡ Router** in the title bar (in a narrow window it shows as a speech-bubble icon at the bottom left), or press `Cmd+Alt+R`
      (change it in Settings › Shortcuts), to open the Router session; the button shows a count when tickets need a person.
    - In any session's composer, type `/router do X in my_note`: the text goes straight to the Router, then the Router opens so you can read the reply.
@@ -121,24 +127,30 @@ Tools are registered globally; the host does not hand them out by role. The five
 The Watchdog session is also recognized by id: it can use `tell` / `stop_ticket` / `retry_dead` and the read-only tools,
 but cannot `delegate` or `pause`, and cannot create or replace the Router (the same for the tool and for `/super-router`).
 
-## Sidebar panel (requires installing as a "package")
+## Sidebar panel
 
 <img src="docs/images/board-panel.png" alt="The Superagent side panel: running, pending, dead-letter and ticket counts, the ticket list and recent events" width="320">
 
 The session sidebar has a permanent **Superagent** tab (pinned first, cannot be closed). Open it for an overview of tickets:
 status, queue, ticket list (click in for the full report), input history, dead letters.
 
-**It only appears when the plugin is installed from a package source.** This is the host's behavior, not our choice. Tested with the same code:
+**It only appears when the plugin is installed as a package** (from Git, npm or a tarball; following "Installation" above does this).
+This is the host's behavior, not our choice. Tested with the same code:
 with `plugins: ["./"]` (directory loading) the host reports `features: {server: true}`, with no `gui`;
 packed as a tarball and installed via `file:`, it becomes `{server: true, gui: true}`, and only then does the panel load.
 The reason is that the desktop main process only reads the `./gui-experimental` export of **installed packages**.
+
+The panel bundle `dist/gui-experimental.cjs` is committed to the repository; a Git install uses it as is, without building.
+
+**When changing this repository's code**: directory loading shows no panel, so install your local code into the global config and try it there:
 
 ```sh
 pnpm run install:gui   # build the panel bundle → pnpm pack → point this plugin's entry in the global opencode.json at the tarball (keeps options and other plugins; backs up first)
 # then restart the OpenCode app (not just the conversation)
 ```
 
-The cost: after this, changes to `src/` do not take effect on their own; you must rerun `install:gui`.
+After this, changes to `src/` do not take effect on their own; rerun `install:gui`. If you change `src/gui*.tsx`, commit the rebuilt `dist/` with it:
+`tests/dist.test.ts` rebuilds the bundle from the current source and compares it byte for byte with the committed one, so forgetting fails the test.
 The panel's data still goes through the local HTTP interface below — the GUI runs in the desktop window and cannot reach the server plugin's storage.
 
 ## Event intake and panel
@@ -240,7 +252,7 @@ The `dispatcher_guard` field of `superagent_health` lists which tools were actua
 **No unread dot on worker sessions.**
 You only talk to the Router, and the Router relays what workers report, so nobody needs to open a worker session. When the plugin creates a worker it tags the session metadata with
 `superagent: {role: "worker"}`; the desktop half (the GUI bundle that also carries the sidebar panel, running in the app's main process) marks tagged sessions as viewed whenever they go idle,
-and clears leftover dots at startup. The server plugin API has no "mark viewed" call, so only the desktop half can do this: **it works only when installed as a package** (see "Sidebar panel");
+and clears leftover dots at startup. The server plugin API has no "mark viewed" call, so only the desktop half can do this: **it does not work with directory loading (`plugins: ["./"]`)** (see "Sidebar panel");
 a git install has no GUI bundle and the dots stay. Workers created before the tag existed are tagged once when the plugin starts.
 
 **Delivery is a persistent queue, not a single call.**

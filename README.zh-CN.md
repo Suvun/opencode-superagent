@@ -24,8 +24,14 @@
 { "plugins": ["github:starCarlos/opencode-superagent#main"] }
 ```
 
-或者 `opencode plugin add github:starCarlos/opencode-superagent`，它写进的就是全局配置。
-要侧栏面板和 worker 自动标已读，得按「包」装，见「侧栏面板」。
+或者用命令行，它写进的就是全局配置：
+
+```sh
+opencode plugin add github:starCarlos/opencode-superagent#main
+```
+
+装完**重启 OpenCode 应用**（不是只重启对话）。从 Git 装就是完整的：标题栏的 Router 按钮、`/router`、侧栏面板、
+worker 自动标已读都在里面，不用自己构建。带上 `#main`，之后 `opencode plugin update` 能拿到新版本。
 
 全局装是必需的，不是推荐：Router 住在家目录里，它的工具由家目录那份插件实例提供，只装在某个项目里的话，
 Router 会话里就没有调度工具。也不要在项目的 `opencode.json` 里再装一份：同名插件会以项目里那份为准，
@@ -36,7 +42,7 @@ Router 会话里就没有调度工具。也不要在项目的 `opencode.json` �
 全局只有一个 Router，像 dsh-world 的「家会话」：它住在固定的家目录里（默认 `~/.local/share/opencode-superagent`，
 可以用 `home` 选项改），不属于任何项目。你所有项目的事都跟它说，它把 worker 派到对应的项目里干活。
 
-1. 在任何项目里都能找到它（桌面端，按「包」安装时）：
+1. 在任何项目里都能找到它（桌面端）：
    - 点标题栏的 **⚡ Router** 按钮（窗口较窄时只显示成左下角的对话气泡图标），或按 `Cmd+Alt+R`
      （可在 设置 › 快捷键 里改），直接打开 Router 会话；有要人看的单时按钮上会带数字。
    - 在任意会话的输入框里敲 `/router 在 my_note 里整理笔记`：这句话直接交给 Router，然后切到 Router 看回复。
@@ -121,24 +127,30 @@ Router 会话里就没有调度工具。也不要在项目的 `opencode.json` �
 Watchdog 会话也按 id 认：它能用 `tell` / `stop_ticket` / `retry_dead` 和只读工具，
 不能 `delegate`、`pause`，也不能新建或更换 Router（工具和 `/super-router` 都一样）。
 
-## 侧栏面板（需要按「包」安装）
+## 侧栏面板
 
 <img src="docs/images/board-panel.png" alt="侧栏的 Superagent 面板：运行中、待投递、死信、工单数，工单列表和最近事件" width="320">
 
 会话侧栏里有一个常驻的 **Superagent** 标签（钉在最前，关不掉），点开就是工单总览：
 状态、队列、工单列表（点进去看完整汇报）、插话记录、死信。
 
-**它只在插件以 package 源安装时才出现。** 这是宿主的行为，不是我们的选择：实测同一份代码，
+**它只在插件以包的形式安装时才出现**（从 Git、npm 或 tarball 装都算，按上面「安装」做就是）。
+这是宿主的行为，不是我们的选择：实测同一份代码，
 `plugins: ["./"]`（目录加载）下宿主报 `features: {server: true}`、没有 `gui`；
 打成 tarball 按 `file:` 安装后变成 `{server: true, gui: true}`，面板才会加载。
 原因是桌面端主进程只读**已安装包**的 `./gui-experimental` 导出。
+
+面板产物 `dist/gui-experimental.cjs` 提交在仓库里，从 Git 安装时宿主不跑构建，直接用它。
+
+**改本仓库代码时**：目录加载看不到面板，用下面这条把本地代码装进全局配置再试：
 
 ```sh
 pnpm run install:gui   # 构建面板产物 → pnpm pack → 把全局 opencode.json 里本插件那项指向 tarball（保留 options 和别的插件，先备份）
 # 然后重启 OpenCode 应用（不是只重启对话）
 ```
 
-代价：之后改 `src/` 不会自动生效，要重跑 `install:gui`。
+之后改 `src/` 不会自动生效，要重跑 `install:gui`。改了 `src/gui*.tsx` 要连同重新构建的 `dist/` 一起提交，
+`tests/dist.test.ts` 会把仓库里的产物和当前源码重新构建的结果逐字节比对，忘了就会失败。
 面板的数据仍走下面的本地 HTTP 接口——GUI 运行在桌面窗口里，拿不到服务端插件的存储。
 
 ## 事件入口与面板
@@ -240,7 +252,7 @@ Router / Watchdog 的权限规则里有 `shell`/`edit`/`subagent` 等 deny，但
 **worker 会话不留未读蓝点。**
 你只和 Router 说话，worker 的结果由 Router 转述，worker 会话本身没人需要点开。插件建 worker 时在会话 metadata 里打上
 `superagent: {role: "worker"}` 标记；桌面端那一半（侧栏面板所在的 GUI 包，在应用主进程里跑）看到带标记的会话变空闲就标已读，
-启动时也会把以前留下的清掉。服务端插件没有「标已读」的接口，所以这件事只能由桌面端做：**只在按「包」安装时生效**（见「侧栏面板」），
+启动时也会把以前留下的清掉。服务端插件没有「标已读」的接口，所以这件事只能由桌面端做：**目录加载（`plugins: ["./"]`）时不生效**（见「侧栏面板」），
 从 git 装的话没有 GUI 包，蓝点照旧。加标记之前建的 worker，插件启动时会补一次标记。
 
 **投递是持久队列，不是一次调用。**

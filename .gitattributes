@@ -1,0 +1,2 @@
+# 面板产物按原样提交，Windows 检出时不能被改成 CRLF，否则 tests/dist.test.ts 会误报
+dist/gui-experimental.cjs -text
