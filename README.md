@@ -21,13 +21,13 @@ Not yet published to npm. **Install it in the global config** (`~/.config/openco
 
 ```jsonc
 // Global config: install from git
-{ "plugins": ["github:starCarlos/opencode-superagent#main"] }
+{ "plugins": ["github:Suvun/opencode-superagent#main"] }
 ```
 
 Or from the command line, which writes to the global config:
 
 ```sh
-opencode plugin add github:starCarlos/opencode-superagent#main
+opencode plugin add github:Suvun/opencode-superagent#main
 ```
 
 Then **restart the OpenCode app** (not just the conversation). A Git install is complete: the Router button in the title bar, `/router`,

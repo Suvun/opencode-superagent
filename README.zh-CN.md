@@ -21,13 +21,13 @@
 
 ```jsonc
 // 全局配置：从 git 装
-{ "plugins": ["github:starCarlos/opencode-superagent#main"] }
+{ "plugins": ["github:Suvun/opencode-superagent#main"] }
 ```
 
 或者用命令行，它写进的就是全局配置：
 
 ```sh
-opencode plugin add github:starCarlos/opencode-superagent#main
+opencode plugin add github:Suvun/opencode-superagent#main
 ```
 
 装完**重启 OpenCode 应用**（不是只重启对话）。从 Git 装就是完整的：标题栏的 Router 按钮、`/router`、侧栏面板、
